@@ -1,0 +1,938 @@
+---
+title: "GCS2.0 Stage 2 — GCS exposure: serial + initial triplet"
+subtitle: "Build derived_ventilation; pull GCS chartevents; classify untestable; extract Initial GCS"
+date: today
+---
+
+<!--
+PURPOSE
+=======
+Stage 2 turns raw MIMIC-IV ICU chartevents into the two GCS exposure
+tables that the rest of the pipeline depends on:
+
+  1. `gcs2_serial.parquet` — every (stay × charttime) ICU GCS measurement
+     for the extended cohort, pivoted wide (E / V / M / total), with three
+     context flags computed at each charttime (intubated, sedated,
+     analgesic) and a fully-classified `untestable_reason` ∈
+     {intubation, sedation_context, other, NA}.
+
+  2. `initial_gcs_cohort.parquet` — one row per cohort stay: the Initial
+     GCS triplet measured within `intime ± 2h`. This is the primary
+     "presentation severity" exposure of Paper 1.
+
+To build (1) we first port the MIMIC vendor concept SQL for ventilation
+(`measurement/ventilator_setting.sql`, `measurement/oxygen_delivery.sql`,
+`treatment/ventilation.sql`) into local DuckDB temp tables — the resulting
+`derived_ventilation` table gives non-overlapping episodes labeled by
+`ventilation_status` (InvasiveVent / NonInvasiveVent / HFNC /
+SupplementalOxygen / Tracheostomy / None), which we then index by GCS
+charttime to compute `intubated_at_time`.
+
+`sedated_at_time` and `analgesic_at_time` are computed similarly from
+`icu_inputevents`, split by `drug_subclass` (sedative vs analgesic) from
+`setup_resolved_itemids.parquet`. We never pool the two — continuous
+analgesia (fentanyl / morphine / hydromorphone PCA) is given to many
+non-intubated patients, so reporting them as a single "sedation context"
+flag inflates the untestable rate for routine analgesia.
+
+INPUTS
+======
+  - `output/data/cohort_ids.parquet`              — extended cohort + intime/outtime
+  - `output/data/setup_resolved_itemids.parquet`  — sedation / analgesia itemids
+  - MIMIC-IV tables: `icu_chartevents`, `icu_inputevents`
+
+OUTPUTS
+=======
+  - `output/data/gcs2_serial.parquet`         — serial GCS, strict in-ICU
+  - `output/data/initial_gcs_cohort.parquet`  — Initial GCS triplet per stay
+
+WINDOWS USED IN THE SQL PULLS (and why they differ)
+===================================================
+  GCS chartevents:      `intime - 2h .. GREATEST(outtime, intime + 2h)`
+    — Broad pull so the Initial-GCS ±2h-around-intime window is fully
+      covered even for ultra-short stays where outtime < intime + 2h.
+      Strict-filtered down to `intime..outtime` at the gcs2_serial output
+      write (see Section 8).
+  Ventilator setting / O2 device:   same pre-intime window
+    — Lets `derived_ventilation` observe ED-intubated patients whose first
+      ICU vent_setting is charted just before intime (charting lag).
+  Inputevents (sedation/analgesia): no charttime window
+    — Inputevents already span starttime..endtime, so a sedative infusion
+      that began in the ED is detected naturally when its window covers a
+      pre-intime GCS charttime.
+
+INITIAL GCS PICK RULE (find_initial_triplet)
+============================================
+Per SAP §5.1, a same-charttime complete triplet within `intime ± 2h` is
+preferred categorically; ±30 min synthesized combinations are used only
+when no same-charttime triplet exists. Within the chosen mode, pick the
+EARLIEST anchor (`min(te, tv, tm)`) → smallest total span → smallest E
+index. The exhaustive search matches the Stage 1 Initial-GCS triplet flag
+(gate G10) exactly, so a stay with that flag set will always produce an
+Initial GCS triplet here.
+-->
+
+```{r setup, message=FALSE, warning=FALSE}
+suppressPackageStartupMessages({
+  library(DBI); library(duckdb); library(dplyr); library(tidyr)
+  library(arrow); library(lubridate); library(knitr)
+})
+source("R/db.R"); source("R/codelists.R"); source("R/helpers.R")
+
+project_root <- normalizePath("../..")
+out_data_dir <- file.path(project_root, "output", "data")
+out_reports_dir <- file.path(project_root, "output", "reports")
+
+log_decision <- function(stage, context, choice, rationale, user_action = "informational") {
+  row <- sprintf("| %s | %s | %s | %s | %s | %s |\n",
+                 format(Sys.time(), "%Y-%m-%d %H:%M"),
+                 stage, context, choice, rationale, user_action)
+  cat(row, file = file.path(out_reports_dir, "decisions_log.md"), append = TRUE)
+}
+
+con <- connect_mimic()
+
+cohort_ids <- arrow::read_parquet(file.path(out_data_dir, "cohort_ids.parquet"))
+setup_itemids <- arrow::read_parquet(file.path(out_data_dir, "setup_resolved_itemids.parquet"))
+# (b)-ordering: operate on the screened set (G1–G7), which includes GCS-
+# missing stays. Initial/serial GCS is naturally NA for stays without a
+# triplet; the GCS gate (G10) is applied in Stage 5.
+liberal_idx <- cohort_ids$screened_member_liberal
+cohort_stays <- cohort_ids$stay_id[liberal_idx]
+cat("Screened stays (extended liberal, G1–G7):", length(cohort_stays), "\n")
+
+# `_cohort_stays` carries (intime, outtime) so every downstream chartevents /
+# inputevents pull can bound rows by ICU stay window. Without `outtime`, GCS
+# (or sedation, ventilation) rows occasionally documented after ICU discharge
+# leak into the serial / exposure tables — review of an earlier extraction
+# found ~21 post-outtime serial GCS rows and 517 post-outtime landmark hits.
+DBI::dbWriteTable(con, "_cohort_stays",
+                  data.frame(
+                    stay_id = cohort_stays,
+                    intime  = cohort_ids$intime[liberal_idx],
+                    outtime = cohort_ids$outtime[liberal_idx]
+                  ),
+                  overwrite = TRUE, temporary = TRUE)
+```
+
+# 1. Build derived_ventilation (vendor SQL ported)
+
+`reference_sql/.../concepts_duckdb/treatment/ventilation.sql` + dependencies
+(`measurement/ventilator_setting.sql` + `measurement/oxygen_delivery.sql`).
+Table references substituted: `mimiciv_icu.chartevents` → `icu_chartevents`.
+Pre-filter to cohort stays for performance.
+
+```{r derived-ventilator-setting}
+DBI::dbExecute(con, "
+CREATE TEMP TABLE derived_ventilator_setting AS
+WITH ce AS (
+  SELECT ce.subject_id, ce.stay_id, ce.charttime, ce.itemid, ce.value,
+    CASE
+      WHEN ce.itemid = 223835 THEN CASE
+        WHEN ce.valuenum >= 0.20 AND ce.valuenum <= 1 THEN ce.valuenum * 100
+        WHEN ce.valuenum > 1 AND ce.valuenum < 20 THEN NULL
+        WHEN ce.valuenum >= 20 AND ce.valuenum <= 100 THEN ce.valuenum
+        ELSE NULL END
+      WHEN ce.itemid IN (220339, 224700) THEN
+        CASE WHEN ce.valuenum > 100 THEN NULL WHEN ce.valuenum < 0 THEN NULL ELSE ce.valuenum END
+      ELSE ce.valuenum
+    END AS valuenum,
+    ce.valueuom, ce.storetime
+  FROM icu_chartevents ce
+  INNER JOIN _cohort_stays cs ON ce.stay_id = cs.stay_id
+  WHERE ce.value IS NOT NULL AND ce.stay_id IS NOT NULL
+    -- Mirror the Initial-GCS window (`intime - 2h .. GREATEST(outtime,
+    -- intime + 2h)`) so derived_ventilation can observe pre-intime
+    -- intubation evidence. Without this, an `intime - 1h` GCS row would
+    -- inherit `intubated_at_time = FALSE` even when ventilator-setting
+    -- chartevents in the same pre-intime window clearly show invasive
+    -- ventilation (typical ED-intubated TBI). Downstream `intubation_time`
+    -- in Stage 4 also benefits — pre-intime starts correctly trigger
+    -- `already_intubated_at_icu_admission`.
+    AND ce.charttime BETWEEN cs.intime - INTERVAL '2 hours'
+                       AND  GREATEST(cs.outtime, cs.intime + INTERVAL '2 hours')
+    AND ce.itemid IN (224688, 224689, 224690, 224687, 224685, 224684, 224686,
+                       224696, 220339, 224700, 223835, 223849, 229314, 223848, 224691)
+)
+SELECT subject_id, stay_id, charttime,
+  MAX(CASE WHEN itemid = 223849 THEN value END) AS ventilator_mode,
+  MAX(CASE WHEN itemid = 229314 THEN value END) AS ventilator_mode_hamilton,
+  MAX(CASE WHEN itemid = 223848 THEN value END) AS ventilator_type
+FROM ce
+GROUP BY subject_id, stay_id, charttime
+")
+n_vs <- DBI::dbGetQuery(con, "SELECT COUNT(*) AS n FROM derived_ventilator_setting")$n
+cat("derived_ventilator_setting rows:", n_vs, "\n")
+```
+
+```{r derived-oxygen-delivery}
+DBI::dbExecute(con, "
+CREATE TEMP TABLE derived_oxygen_delivery AS
+WITH ce_stg1 AS (
+  SELECT ce.subject_id, ce.stay_id, ce.charttime,
+    CASE WHEN ce.itemid IN (223834, 227582) THEN 223834 ELSE ce.itemid END AS itemid,
+    ce.value, ce.valuenum, ce.valueuom, ce.storetime
+  FROM icu_chartevents ce
+  INNER JOIN _cohort_stays cs ON ce.stay_id = cs.stay_id
+  WHERE ce.value IS NOT NULL
+    -- Loosened to the Initial-GCS window for pre-intime context (see comment
+    -- in derived_ventilator_setting above).
+    AND ce.charttime BETWEEN cs.intime - INTERVAL '2 hours'
+                       AND  GREATEST(cs.outtime, cs.intime + INTERVAL '2 hours')
+    AND ce.itemid IN (223834, 227582, 227287)
+), ce_stg2 AS (
+  SELECT subject_id, stay_id, charttime, itemid, value, valuenum, valueuom,
+    ROW_NUMBER() OVER (PARTITION BY subject_id, stay_id, charttime, itemid ORDER BY storetime DESC) AS rn
+  FROM ce_stg1
+), o2 AS (
+  SELECT ce.subject_id, ce.stay_id, ce.charttime, ce.itemid,
+         ce.value AS o2_device,
+    ROW_NUMBER() OVER (PARTITION BY ce.subject_id, ce.stay_id, ce.charttime, ce.itemid
+                       ORDER BY ce.value NULLS FIRST) AS rn
+  FROM icu_chartevents ce
+  INNER JOIN _cohort_stays cs ON ce.stay_id = cs.stay_id
+  WHERE ce.itemid = 226732
+    AND ce.charttime BETWEEN cs.intime - INTERVAL '2 hours'
+                       AND  GREATEST(cs.outtime, cs.intime + INTERVAL '2 hours')
+), stg AS (
+  SELECT COALESCE(ce.subject_id, o2.subject_id) AS subject_id,
+    COALESCE(ce.stay_id, o2.stay_id) AS stay_id,
+    COALESCE(ce.charttime, o2.charttime) AS charttime,
+    COALESCE(ce.itemid, o2.itemid) AS itemid,
+    ce.value, ce.valuenum, o2.o2_device, o2.rn
+  FROM ce_stg2 ce
+  FULL OUTER JOIN o2
+    ON ce.subject_id = o2.subject_id
+   AND ce.stay_id = o2.stay_id
+   AND ce.charttime = o2.charttime
+  WHERE ce.rn = 1 OR ce.rn IS NULL
+)
+SELECT subject_id, stay_id, charttime,
+  MAX(CASE WHEN rn = 1 THEN o2_device END) AS o2_delivery_device_1
+FROM stg
+GROUP BY subject_id, stay_id, charttime
+")
+n_od <- DBI::dbGetQuery(con, "SELECT COUNT(*) AS n FROM derived_oxygen_delivery")$n
+cat("derived_oxygen_delivery rows:", n_od, "\n")
+```
+
+```{r derived-ventilation}
+# Port vendor ventilation.sql logic
+DBI::dbExecute(con, "
+CREATE TEMP TABLE derived_ventilation AS
+WITH tm AS (
+  SELECT stay_id, charttime FROM derived_ventilator_setting
+  UNION
+  SELECT stay_id, charttime FROM derived_oxygen_delivery
+), vs AS (
+  SELECT tm.stay_id, tm.charttime,
+    od.o2_delivery_device_1,
+    COALESCE(vsx.ventilator_mode, vsx.ventilator_mode_hamilton) AS vent_mode,
+    CASE
+      WHEN od.o2_delivery_device_1 IN ('Tracheostomy tube', 'Trach mask ') THEN 'Tracheostomy'
+      WHEN od.o2_delivery_device_1 IN ('Endotracheal tube')
+        OR vsx.ventilator_mode IN ('(S) CMV','APRV','APRV/Biphasic+ApnPress','APRV/Biphasic+ApnVol','APV (cmv)','Ambient','Apnea Ventilation','CMV','CMV/ASSIST','CMV/ASSIST/AutoFlow','CMV/AutoFlow','CPAP/PPS','CPAP/PSV','CPAP/PSV+Apn TCPL','CPAP/PSV+ApnPres','CPAP/PSV+ApnVol','MMV','MMV/AutoFlow','MMV/PSV','MMV/PSV/AutoFlow','P-CMV','PCV+','PCV+/PSV','PCV+Assist','PRES/AC','PRVC/AC','PRVC/SIMV','PSV/SBT','SIMV','SIMV/AutoFlow','SIMV/PRES','SIMV/PSV','SIMV/PSV/AutoFlow','SIMV/VOL','SYNCHRON MASTER','SYNCHRON SLAVE','VOL/AC')
+        OR vsx.ventilator_mode_hamilton IN ('APRV','APV (cmv)','Ambient','(S) CMV','P-CMV','SIMV','APV (simv)','P-SIMV','VS','ASV')
+      THEN 'InvasiveVent'
+      WHEN od.o2_delivery_device_1 IN ('Bipap mask ','CPAP mask ')
+        OR vsx.ventilator_mode_hamilton IN ('DuoPaP','NIV','NIV-ST')
+      THEN 'NonInvasiveVent'
+      WHEN od.o2_delivery_device_1 IN ('High flow nasal cannula') THEN 'HFNC'
+      WHEN od.o2_delivery_device_1 IN ('Non-rebreather','Face tent','Aerosol-cool','Venti mask ','Medium conc mask ','Ultrasonic neb','Vapomist','Oxymizer','High flow neb','Nasal cannula') THEN 'SupplementalOxygen'
+      WHEN od.o2_delivery_device_1 IN ('None') THEN 'None'
+      ELSE NULL
+    END AS ventilation_status
+  FROM tm
+  LEFT JOIN derived_ventilator_setting vsx ON tm.stay_id = vsx.stay_id AND tm.charttime = vsx.charttime
+  LEFT JOIN derived_oxygen_delivery od ON tm.stay_id = od.stay_id AND tm.charttime = od.charttime
+), vd0 AS (
+  SELECT stay_id, charttime,
+    LAG(charttime, 1) OVER (PARTITION BY stay_id, ventilation_status ORDER BY charttime NULLS FIRST) AS charttime_lag,
+    LEAD(charttime, 1) OVER w AS charttime_lead,
+    ventilation_status,
+    LAG(ventilation_status, 1) OVER w AS ventilation_status_lag
+  FROM vs WHERE ventilation_status IS NOT NULL
+  WINDOW w AS (PARTITION BY stay_id ORDER BY charttime NULLS FIRST)
+), vd1 AS (
+  SELECT stay_id, charttime, charttime_lag, charttime_lead, ventilation_status,
+    DATE_DIFF('microseconds', charttime_lag, charttime)/60000000.0/60 AS ventduration,
+    CASE
+      WHEN ventilation_status_lag IS NULL THEN 1
+      WHEN DATE_DIFF('microseconds', charttime_lag, charttime)/3600000000.0 >= 14 THEN 1
+      WHEN ventilation_status_lag <> ventilation_status THEN 1
+      ELSE 0
+    END AS new_ventilation_event
+  FROM vd0
+), vd2 AS (
+  SELECT stay_id, charttime, charttime_lead, ventilation_status,
+    SUM(new_ventilation_event) OVER (PARTITION BY stay_id ORDER BY charttime NULLS FIRST) AS vent_seq
+  FROM vd1
+)
+SELECT stay_id, MIN(charttime) AS starttime,
+  MAX(CASE WHEN charttime_lead IS NULL
+           OR DATE_DIFF('microseconds', charttime, charttime_lead)/3600000000.0 >= 14
+           THEN charttime ELSE charttime_lead END) AS endtime,
+  MAX(ventilation_status) AS ventilation_status
+FROM vd2 GROUP BY stay_id, vent_seq
+-- Vendor-faithful: an episode needs >=2 distinct timestamps, so a lone
+-- invasive-vent row (single charttime) is dropped here. Consequence (review
+-- F5): a GCS charted at such an isolated invasive-vent timestamp is NOT
+-- flagged intubated_at_time through the episode interval. Mitigated by the
+-- verbal-ETT text path (is_intubation_value_text on e.g. 'No Response-ETT');
+-- the residual gap is documented in the ventilation QC / Limitations.
+HAVING MIN(charttime) <> MAX(charttime)
+")
+
+ventilation_summary <- DBI::dbGetQuery(con, "
+  SELECT ventilation_status, COUNT(*) AS n_episodes
+  FROM derived_ventilation GROUP BY ventilation_status ORDER BY n_episodes DESC
+")
+kable(ventilation_summary, caption = "derived_ventilation episode distribution")
+```
+
+# 2. Extract serial GCS (cohort stays only)
+
+```{r serial-gcs}
+# Pull a UNION of two windows so this single query serves both downstream uses:
+#   (a) Initial-GCS triplet detection in Section 7 uses `intime ± 2h` and must
+#       therefore see chartevents from `intime - 2h` (matches the Stage 1
+#       Initial-GCS triplet flag, gate G10).
+#   (b) The serial output (`gcs2_serial.parquet`) must be strictly in-ICU
+#       (`intime..outtime`) to avoid landmark / discharge / max-GCS derivations
+#       inheriting boundary-misaligned charts.
+# We use a single broad window `intime - 2h .. GREATEST(outtime, intime + 2h)`
+# here (covers both needs even for ultra-short stays where outtime < intime+2h),
+# then strict-filter the serial-output write in Section 8 down to
+# `intime..outtime`. Initial-GCS extraction in Section 7 keeps the full
+# pre-intime context so it stays aligned with the Initial-GCS gate (G10).
+gcs_raw <- DBI::dbGetQuery(con, "
+  SELECT c.subject_id, c.hadm_id, c.stay_id, c.charttime, c.itemid,
+         c.value, c.valuenum, c.storetime
+  FROM icu_chartevents c
+  INNER JOIN _cohort_stays cs ON c.stay_id = cs.stay_id
+  WHERE c.itemid IN (220739, 223900, 223901)
+    AND c.charttime BETWEEN cs.intime - INTERVAL '2 hours'
+                       AND  GREATEST(cs.outtime, cs.intime + INTERVAL '2 hours')
+")
+cat("Raw GCS chartevents rows:", nrow(gcs_raw), "\n")
+
+# Dedup duplicate component rows at the same (stay, charttime, itemid).
+# slice_tail keeps the LAST row after arrange, so the sort keys decide the
+# winner. `!is.na(valuenum)` is added BEFORE `storetime` so that within a group
+# any row carrying a numeric score sorts after value-less rows; the kept row
+# therefore always has a numeric component when one exists, and we fall back to
+# a value-less row only when every row in the group lacks valuenum. This guards
+# against a verbal later amended to 'No Response-ETT' with NULL valuenum being
+# kept over the numeric original, which would drop the component and diverge
+# from the Stage 1 G10 triplet flag (review F3).
+gcs_raw_dedup <- gcs_raw |>
+  dplyr::arrange(subject_id, hadm_id, stay_id, charttime, itemid,
+                 !is.na(valuenum), storetime) |>
+  dplyr::group_by(subject_id, hadm_id, stay_id, charttime, itemid) |>
+  dplyr::slice_tail(n = 1) |>
+  dplyr::ungroup()
+
+# Wide pivot: one row per (subject_id, hadm_id, stay_id, charttime).
+# Duplicate component rows at the same charttime keep the latest storetime that
+# carries a numeric value (see dedup tie-break above).
+gcs_serial_wide <- gcs_raw_dedup |>
+  dplyr::mutate(
+    component = dplyr::case_when(
+      itemid == 220739 ~ "eye",
+      itemid == 223900 ~ "verbal",
+      itemid == 223901 ~ "motor"
+    )
+  ) |>
+  dplyr::select(subject_id, hadm_id, stay_id, charttime, component, valuenum, value) |>
+  tidyr::pivot_wider(
+    id_cols = c(subject_id, hadm_id, stay_id, charttime),
+    names_from = component, values_from = c(valuenum, value)
+  ) |>
+  dplyr::rename(
+    gcs_eye = valuenum_eye, gcs_verbal = valuenum_verbal, gcs_motor = valuenum_motor,
+    gcs_eye_value_text = value_eye, gcs_verbal_value_text = value_verbal,
+    gcs_motor_value_text = value_motor
+  )
+
+cat("gcs_serial_wide rows:", nrow(gcs_serial_wide),
+    "stays:", length(unique(gcs_serial_wide$stay_id)), "\n")
+```
+
+# 3. Compute intubated_at_time (via derived_ventilation)
+
+Each GCS charttime falls within an InvasiveVent episode interval?
+
+```{r intubated-at-time}
+DBI::dbWriteTable(con, "_gcs_charttimes",
+                  gcs_serial_wide[, c("stay_id", "charttime")],
+                  overwrite = TRUE, temporary = TRUE)
+
+intubated_join <- DBI::dbGetQuery(con, "
+  SELECT g.stay_id, g.charttime,
+    BOOL_OR(v.ventilation_status = 'InvasiveVent') AS intubated_at_time
+  FROM _gcs_charttimes g
+  LEFT JOIN derived_ventilation v
+    ON g.stay_id = v.stay_id
+    AND g.charttime >= v.starttime
+    AND g.charttime <= v.endtime
+  GROUP BY g.stay_id, g.charttime
+")
+intubated_join$intubated_at_time <- tidyr::replace_na(intubated_join$intubated_at_time, FALSE)
+
+gcs_serial_wide <- gcs_serial_wide |>
+  dplyr::left_join(intubated_join, by = c("stay_id", "charttime"))
+cat("Charttimes with intubated_at_time=TRUE:",
+    sum(gcs_serial_wide$intubated_at_time, na.rm = TRUE), "\n")
+```
+
+# 4. Compute sedated_at_time and analgesic_at_time (via icu_inputevents)
+
+ICU continuous sedation/analgesia itemids from `setup_resolved_itemids.parquet`,
+**split by drug subclass** (sedative vs analgesic) so the two are reported as
+separate flags downstream. Rationale: continuous analgesia (fentanyl /
+morphine / hydromorphone PCA) is routinely given to non-intubated patients,
+so pooling it with sedatives makes the resulting "sedation context at
+Initial GCS" flag fire on patients who are not deeply sedated.
+
+```{r sedated-at-time}
+# Helper: run the point-in-time infusion-overlap SQL for an arbitrary set
+# of itemids and return one row per (stay_id, charttime) flagged TRUE when
+# the GCS charttime falls inside an active infusion interval. Output column
+# name is parametrised so we can reuse it for sedatives and analgesics.
+infusion_overlap_flag <- function(con, itemids, flag_col, require_rate = FALSE) {
+  if (length(itemids) == 0) return(NULL)
+  itemids_sql <- paste(itemids, collapse = ",")
+  # require_rate: restrict to continuous infusions (non-null rate) and drop
+  # single boluses. Used for NMB so that an intubation-facilitating bolus of
+  # rocuronium/vecuronium is NOT counted as "receiving neuromuscular blockade";
+  # only sustained infusions are, matching the SAP continuous-NMB definition.
+  rate_clause <- if (require_rate) "AND i.rate IS NOT NULL" else ""
+  DBI::dbGetQuery(con, sprintf("
+    SELECT g.stay_id, g.charttime,
+      BOOL_OR(TRUE) AS %s
+    FROM _gcs_charttimes g
+    INNER JOIN icu_inputevents i
+      ON g.stay_id = i.stay_id
+      AND g.charttime >= i.starttime
+      AND g.charttime <= i.endtime
+      AND i.itemid IN (%s)
+      %s
+    GROUP BY g.stay_id, g.charttime
+  ", flag_col, itemids_sql, rate_clause))
+}
+
+sedative_itemids <- setup_itemids$itemid[
+  setup_itemids$group == "sedation_analgesia_icu" &
+  setup_itemids$in_icu_continuous_list == TRUE &
+  setup_itemids$drug_subclass == "sedative" &
+  !is.na(setup_itemids$itemid)
+]
+analgesic_itemids <- setup_itemids$itemid[
+  setup_itemids$group == "sedation_analgesia_icu" &
+  setup_itemids$in_icu_continuous_list == TRUE &
+  setup_itemids$drug_subclass == "analgesic" &
+  !is.na(setup_itemids$itemid)
+]
+cat("ICU continuous sedative itemids used:",  length(sedative_itemids),  "\n")
+cat("ICU continuous analgesic itemids used:", length(analgesic_itemids), "\n")
+
+if (length(sedative_itemids) == 0) {
+  sedated_join <- gcs_serial_wide |>
+    dplyr::distinct(stay_id, charttime) |>
+    dplyr::mutate(sedated_at_time = FALSE)
+  log_decision(
+    stage = "2", context = "No ICU continuous sedative itemids resolved",
+    choice = "Set sedated_at_time = FALSE for all GCS charttimes.",
+    rationale = "setup_resolved_itemids.parquet had no sedative-subclass itemids.",
+    user_action = "confirm"
+  )
+} else {
+  sedated_join <- infusion_overlap_flag(con, sedative_itemids, "sedated_at_time")
+}
+
+if (length(analgesic_itemids) == 0) {
+  analgesic_join <- gcs_serial_wide |>
+    dplyr::distinct(stay_id, charttime) |>
+    dplyr::mutate(analgesic_at_time = FALSE)
+  log_decision(
+    stage = "2", context = "No ICU continuous analgesic itemids resolved",
+    choice = "Set analgesic_at_time = FALSE for all GCS charttimes.",
+    rationale = "setup_resolved_itemids.parquet had no analgesic-subclass itemids.",
+    user_action = "confirm"
+  )
+} else {
+  analgesic_join <- infusion_overlap_flag(con, analgesic_itemids, "analgesic_at_time")
+}
+
+# Continuous neuromuscular blockade (NMB) at the GCS charttime. NMB itemids are
+# fixed in codelists.R (cisatracurium / vecuronium / rocuronium), not resolved
+# from setup. Mirrors the sedation point-in-time logic but requires a non-null
+# rate so intubation-facilitating boluses are excluded (continuous-NMB only).
+# Added for the S11 sensitivity (exclude intubated/sedated/NMB at first ICU GCS).
+nmb_itemids <- itemid_nmb
+cat("ICU continuous NMB itemids used:", length(nmb_itemids), "\n")
+if (length(nmb_itemids) == 0) {
+  nmb_join <- gcs_serial_wide |>
+    dplyr::distinct(stay_id, charttime) |>
+    dplyr::mutate(nmb_at_time = FALSE)
+  log_decision(
+    stage = "2", context = "No NMB itemids available",
+    choice = "Set nmb_at_time = FALSE for all GCS charttimes.",
+    rationale = "codelists.R itemid_nmb was empty.",
+    user_action = "confirm"
+  )
+} else {
+  nmb_join <- infusion_overlap_flag(con, nmb_itemids, "nmb_at_time",
+                                    require_rate = TRUE)
+}
+
+gcs_serial_wide <- gcs_serial_wide |>
+  dplyr::left_join(sedated_join,   by = c("stay_id", "charttime")) |>
+  dplyr::left_join(analgesic_join, by = c("stay_id", "charttime")) |>
+  dplyr::left_join(nmb_join,       by = c("stay_id", "charttime")) |>
+  dplyr::mutate(
+    sedated_at_time   = tidyr::replace_na(sedated_at_time,   FALSE),
+    analgesic_at_time = tidyr::replace_na(analgesic_at_time, FALSE),
+    nmb_at_time       = tidyr::replace_na(nmb_at_time,       FALSE)
+  )
+cat("Charttimes with sedated_at_time=TRUE:",
+    sum(gcs_serial_wide$sedated_at_time, na.rm = TRUE), "\n")
+cat("Charttimes with analgesic_at_time=TRUE:",
+    sum(gcs_serial_wide$analgesic_at_time, na.rm = TRUE), "\n")
+cat("Charttimes with nmb_at_time=TRUE:",
+    sum(gcs_serial_wide$nmb_at_time, na.rm = TRUE), "\n")
+```
+
+# 5. Untestable detection & classification
+
+Apply text dictionaries from `helpers.R::is_intubation_value_text()` and
+`is_untestable_value_text()` per component, then derive `gcs_*_untestable` flags.
+
+```{r untestable}
+gcs_serial_wide <- gcs_serial_wide |>
+  dplyr::mutate(
+    # Text-based untestable: catches "Unable to assess", "UTA", "Not Assessed" etc.
+    eye_untest_text    = is_untestable_value_text(gcs_eye_value_text),
+    verbal_untest_text = is_untestable_value_text(gcs_verbal_value_text),
+    motor_untest_text  = is_untestable_value_text(gcs_motor_value_text),
+    # Intubation-tagged verbal (e.g., "No Response-ETT")
+    verbal_ett_text    = is_intubation_value_text(gcs_verbal_value_text),
+    # Component-level untestable (any reason)
+    gcs_eye_untestable    = eye_untest_text | (is.na(gcs_eye) & !is.na(gcs_eye_value_text)),
+    gcs_verbal_untestable = verbal_untest_text | verbal_ett_text |
+                            (is.na(gcs_verbal) & !is.na(gcs_verbal_value_text)),
+    gcs_motor_untestable  = motor_untest_text | (is.na(gcs_motor) & !is.na(gcs_motor_value_text)),
+    gcs_has_untestable    = gcs_eye_untestable | gcs_verbal_untestable | gcs_motor_untestable,
+    untestable_reason     = classify_untestable_reason(
+                              intubated_at_time = intubated_at_time | verbal_ett_text,
+                              sedated_at_time   = sedated_at_time,
+                              has_untestable    = gcs_has_untestable),
+    # communication_context: descriptive only
+    communication_context = classify_communication_context(
+                              # documented_aphasia is hardcoded FALSE: clinical
+                              # notes are NOT parsed in this pipeline, so aphasia
+                              # is never chart-adjudicated here (descriptive-only,
+                              # SAP S6.3). The manuscript must not imply aphasia
+                              # status was extracted (review F7).
+                              documented_aphasia    = FALSE,
+                              language_proxy_active = FALSE)  # default; refined when joining lep_proxy
+  )
+
+# Compute gcs_total (sum of numeric values; NA if any component NA)
+gcs_serial_wide <- gcs_serial_wide |>
+  dplyr::mutate(
+    gcs_total = ifelse(!is.na(gcs_eye) & !is.na(gcs_verbal) & !is.na(gcs_motor),
+                       as.integer(gcs_eye + gcs_verbal + gcs_motor),
+                       NA_integer_)
+  )
+
+cat("Total rows:", nrow(gcs_serial_wide), "\n")
+cat("untestable_reason distribution:\n")
+print(table(gcs_serial_wide$untestable_reason, useNA = "ifany"))
+```
+
+Add `location` column (currently all ICU since chartevents is ICU-only).
+
+```{r location}
+gcs_serial_wide$location <- "ICU"
+```
+
+# 6. communication_context with lep_proxy (refined)
+
+Join `lep_proxy` from cohort_ids and re-apply classifier where verbal score is low.
+
+```{r comm-context-refined}
+lep_map <- cohort_ids[, c("stay_id", "lep_proxy")]
+gcs_serial_wide <- gcs_serial_wide |>
+  dplyr::left_join(lep_map, by = "stay_id") |>
+  dplyr::mutate(
+    language_proxy_active = !is.na(lep_proxy) & lep_proxy == "Non-English preferred" &
+                            (is.na(gcs_verbal) | gcs_verbal <= 2),
+    communication_context = classify_communication_context(
+                              documented_aphasia    = FALSE,
+                              language_proxy_active = language_proxy_active)
+  )
+cat("communication_context distribution:\n")
+print(table(gcs_serial_wide$communication_context, useNA = "ifany"))
+```
+
+# 7. Initial GCS triplet extraction (intime ±2h, ±30 min triplet)
+
+```{r initial-gcs}
+# Restrict Initial-GCS extraction to stays the Stage 1 G10 gate flagged as
+# having a complete triplet. Stage 1's `gate_g10_initial_gcs` is the
+# authoritative analytic-cohort gate, so initial_gcs must align with it 1:1
+# (Stage 2's exhaustive finder can otherwise differ by an edge-case stay).
+intime_map <- cohort_ids |>
+  dplyr::filter(screened_member_liberal & gate_g10_initial_gcs) |>
+  dplyr::select(subject_id, hadm_id, stay_id, intime, ed_outtime)
+
+# OR helper for merging the synthesized-triplet context flags (intubation /
+# sedation / analgesia / NMB) across the E/V/M source rows.
+# NB (review F9): with na.rm = TRUE an all-NA input collapses to FALSE, not NA.
+# That is the intended default here (an absent/unknown context flag is treated
+# as "not active" when merging source rows) but it is a silent assumption, so
+# downstream context flags are never NA for synthesized triplets.
+or_false <- function(...) {
+  any(unlist(list(...)), na.rm = TRUE)
+}
+
+# Per-stay triplet picker.
+#
+# Selection rule (SAP §5.1, review F1): a same-`charttime` complete triplet
+# within `intime ± 2h` is preferred CATEGORICALLY; ±30 min synthesized
+# combinations are used only when no same-`charttime` triplet exists. Within
+# the chosen mode, pick the EARLIEST anchor (`min(te, tv, tm)`) → smallest
+# total span → smallest E index.
+#
+# Candidates from both modes are collected and ranked together with mode as the
+# primary key (same_charttime before 30min_span), then anchor. This keeps the
+# finder exhaustive and aligned with the Stage 1 G10 triplet flag while
+# honoring the SAP same-charttime preference. (A prior version sorted by anchor
+# first, which could pick an earlier-anchored synthesized triplet over a later
+# same-`charttime` one for ~5 stays — the divergence flagged in review F1.)
+find_initial_triplet <- function(stay_df, intime) {
+  win <- stay_df |>
+    dplyr::filter(charttime >= intime - lubridate::hours(2),
+                  charttime <= intime + lubridate::hours(2)) |>
+    dplyr::arrange(charttime)
+  if (nrow(win) == 0) return(NULL)
+
+  candidates <- list()
+
+  # 1) Same-`charttime` triplets (E, V, M all non-NA at the same row).
+  same_idx <- which(!is.na(win$gcs_eye) & !is.na(win$gcs_verbal) &
+                    !is.na(win$gcs_motor))
+  for (i in same_idx) {
+    candidates[[length(candidates) + 1L]] <- list(
+      anchor_num = as.numeric(win$charttime[i]),
+      anchor     = win$charttime[i],
+      span_sec   = 0,
+      mode       = "same_charttime",
+      e_idx      = i, v_idx = i, m_idx = i
+    )
+  }
+
+  # 2) ±30 min synthesized triplets, exhaustive (V, M) per E.
+  #    For each E, consider every (V, M) pair inside ±30 min of E whose full
+  #    E/V/M span is ≤30 min, and keep the one giving the earliest anchor
+  #    (tie → smallest span). This stays compatible with the cohort-gate G10
+  #    test in `01_cohort.qmd`, which is also exhaustive.
+  eye_idx_all  <- which(!is.na(win$gcs_eye))
+  verb_idx_all <- which(!is.na(win$gcs_verbal))
+  motr_idx_all <- which(!is.na(win$gcs_motor))
+  if (length(eye_idx_all) > 0 && length(verb_idx_all) > 0 &&
+      length(motr_idx_all) > 0) {
+    for (i in eye_idx_all) {
+      te <- win$charttime[i]
+      dv <- abs(as.numeric(win$charttime[verb_idx_all] - te, units = "secs"))
+      dm <- abs(as.numeric(win$charttime[motr_idx_all] - te, units = "secs"))
+      v_in <- verb_idx_all[dv <= 30 * 60]
+      m_in <- motr_idx_all[dm <= 30 * 60]
+      if (length(v_in) == 0 || length(m_in) == 0) next
+
+      best_iv <- NA_integer_; best_im <- NA_integer_
+      best_anchor_num <- Inf; best_span <- Inf; best_anchor <- NULL
+      for (jv in v_in) {
+        nv <- win$charttime[jv]
+        for (jm in m_in) {
+          nm <- win$charttime[jm]
+          ts <- c(te, nv, nm)
+          span_try <- as.numeric(max(ts) - min(ts), units = "secs")
+          if (span_try > 30 * 60) next
+          anchor_try     <- min(ts)
+          anchor_try_num <- as.numeric(anchor_try)
+          better <- anchor_try_num < best_anchor_num ||
+            (anchor_try_num == best_anchor_num && span_try < best_span)
+          if (better) {
+            best_anchor_num <- anchor_try_num
+            best_anchor     <- anchor_try
+            best_span       <- span_try
+            best_iv <- jv; best_im <- jm
+          }
+        }
+      }
+
+      if (!is.na(best_iv)) {
+        candidates[[length(candidates) + 1L]] <- list(
+          anchor_num = best_anchor_num,
+          anchor     = best_anchor,
+          span_sec   = best_span,
+          mode       = "30min_span",
+          e_idx      = i, v_idx = best_iv, m_idx = best_im
+        )
+      }
+    }
+  }
+
+  if (length(candidates) == 0L) return(NULL)
+
+  # Global selection (SAP §5.1, review F1): mode first (same_charttime = 0 wins
+  # over 30min_span = 1, categorically), then earliest anchor → smallest span →
+  # smallest E index within the chosen mode.
+  anchors_num <- vapply(candidates, function(x) x$anchor_num, numeric(1))
+  mode_pri    <- vapply(candidates,
+                        function(x) if (x$mode == "same_charttime") 0L else 1L,
+                        integer(1))
+  spans       <- vapply(candidates, function(x) x$span_sec, numeric(1))
+  e_idxs      <- vapply(candidates, function(x) x$e_idx, integer(1))
+  best        <- candidates[[order(mode_pri, anchors_num, spans, e_idxs)[1]]]
+
+  if (best$mode == "same_charttime") {
+    chosen <- win[best$e_idx, , drop = FALSE]
+    chosen$initial_triplet_mode <- "same_charttime"
+    return(chosen)
+  }
+
+  # 30min_span: synthesize merged row, propagating context flags from each
+  # source row (intubation / sedation / analgesia ORed; untestable_reason
+  # re-classified; communication_context re-classified). Anchor = min(te,
+  # tv, tm), matching the earlier behavior.
+  e_row <- win[best$e_idx, , drop = FALSE]
+  v_row <- win[best$v_idx, , drop = FALSE]
+  m_row <- win[best$m_idx, , drop = FALSE]
+
+  out <- e_row
+  out$gcs_verbal <- v_row$gcs_verbal
+  out$gcs_verbal_value_text <- v_row$gcs_verbal_value_text
+  out$gcs_verbal_untestable <- v_row$gcs_verbal_untestable
+  out$gcs_motor <- m_row$gcs_motor
+  out$gcs_motor_value_text <- m_row$gcs_motor_value_text
+  out$gcs_motor_untestable <- m_row$gcs_motor_untestable
+  out$gcs_has_untestable <- out$gcs_eye_untestable | out$gcs_verbal_untestable | out$gcs_motor_untestable
+  out$gcs_total <- as.integer(out$gcs_eye + v_row$gcs_verbal + m_row$gcs_motor)
+  out$verbal_ett_text <- is_intubation_value_text(out$gcs_verbal_value_text)
+  out$intubated_at_time <- or_false(e_row$intubated_at_time,
+                                    v_row$intubated_at_time,
+                                    m_row$intubated_at_time,
+                                    out$verbal_ett_text)
+  out$sedated_at_time <- or_false(e_row$sedated_at_time,
+                                  v_row$sedated_at_time,
+                                  m_row$sedated_at_time)
+  out$analgesic_at_time <- or_false(e_row$analgesic_at_time,
+                                    v_row$analgesic_at_time,
+                                    m_row$analgesic_at_time)
+  out$nmb_at_time <- or_false(e_row$nmb_at_time,
+                              v_row$nmb_at_time,
+                              m_row$nmb_at_time)
+  out$untestable_reason <- classify_untestable_reason(
+    intubated_at_time = out$intubated_at_time,
+    sedated_at_time   = out$sedated_at_time,
+    has_untestable    = out$gcs_has_untestable
+  )
+  out$language_proxy_active <- or_false(v_row$language_proxy_active)
+  out$communication_context <- classify_communication_context(
+    documented_aphasia    = FALSE,
+    language_proxy_active = out$language_proxy_active
+  )
+  out$charttime <- best$anchor
+  out$initial_triplet_mode <- "30min_span"
+  out
+}
+
+initial_gcs_list <- vector("list", length = nrow(intime_map))
+for (i in seq_len(nrow(intime_map))) {
+  sid <- intime_map$stay_id[i]
+  it  <- intime_map$intime[i]
+  sub <- gcs_serial_wide[gcs_serial_wide$stay_id == sid, ]
+  picked <- find_initial_triplet(sub, it)
+  if (!is.null(picked)) {
+    picked$intime_for_initial <- it
+    picked$ed_outtime <- intime_map$ed_outtime[i]
+    initial_gcs_list[[i]] <- picked
+  }
+}
+initial_gcs_cohort <- dplyr::bind_rows(initial_gcs_list)
+cat("Initial GCS triplet found for stays:", nrow(initial_gcs_cohort), "/", nrow(intime_map), "\n")
+
+# Compute final fields
+initial_gcs_cohort <- initial_gcs_cohort |>
+  dplyr::rename(initial_gcs_charttime = charttime) |>
+  dplyr::mutate(
+    initial_gcs_eye            = gcs_eye,
+    initial_gcs_verbal         = gcs_verbal,
+    initial_gcs_motor          = gcs_motor,
+    initial_gcs_total          = gcs_total,
+    initial_gcs_eye_untestable    = gcs_eye_untestable,
+    initial_gcs_verbal_untestable = gcs_verbal_untestable,
+    initial_gcs_motor_untestable  = gcs_motor_untestable,
+    initial_gcs_has_untestable    = gcs_has_untestable,
+    initial_gcs_untestable_reason = untestable_reason,
+    initial_gcs_communication_context = communication_context,
+    initial_gcs_intubated   = intubated_at_time,
+    initial_gcs_sedated     = sedated_at_time,
+    initial_gcs_analgesic   = analgesic_at_time,
+    initial_gcs_nmb         = nmb_at_time,
+    initial_gcs_offset_from_intime_min = as.numeric(
+      initial_gcs_charttime - intime_for_initial, units = "mins"),
+    initial_gcs_after_ed_outtime = !is.na(ed_outtime) & initial_gcs_charttime > ed_outtime,
+    initial_gcs_eye_value_text    = gcs_eye_value_text,
+    initial_gcs_verbal_value_text = gcs_verbal_value_text,
+    initial_gcs_motor_value_text  = gcs_motor_value_text
+  ) |>
+  dplyr::select(subject_id, hadm_id, stay_id,
+    initial_gcs_eye, initial_gcs_verbal, initial_gcs_motor, initial_gcs_total,
+    initial_gcs_eye_untestable, initial_gcs_verbal_untestable, initial_gcs_motor_untestable,
+    initial_gcs_has_untestable, initial_gcs_untestable_reason,
+    initial_gcs_communication_context,
+    initial_gcs_charttime, initial_gcs_offset_from_intime_min,
+    initial_gcs_intubated, initial_gcs_sedated, initial_gcs_analgesic, initial_gcs_nmb,
+    initial_gcs_after_ed_outtime,
+    initial_gcs_eye_value_text, initial_gcs_verbal_value_text, initial_gcs_motor_value_text,
+    initial_triplet_mode
+  )
+
+# Sanity: triplet found ≈ G10 Initial-GCS flag count among screened_liberal.
+# (b)-ordering note: initial_gcs_cohort has one row per triplet-positive
+# screened stay; GCS-missing screened stays intentionally have no row and
+# join to NA downstream.
+cohort_g10_pass <- sum(cohort_ids$gate_g10_initial_gcs & cohort_ids$screened_member_liberal)
+if (nrow(initial_gcs_cohort) != cohort_g10_pass) {
+  log_decision(
+    stage = "2", context = "Initial GCS triplet count differs from cohort_ids G10 flag count",
+    choice = sprintf("Stage 1 G10 flag: %d, Stage 2 found triplet: %d. Diff: %d.",
+                     cohort_g10_pass, nrow(initial_gcs_cohort),
+                     cohort_g10_pass - nrow(initial_gcs_cohort)),
+    rationale = "Stage 1 used same triplet logic; small differences may reflect timezone or ordering.",
+    user_action = "confirm"
+  )
+}
+cat("Cohort G10 flag:", cohort_g10_pass,
+    " | Stage 2 triplet:", nrow(initial_gcs_cohort), "\n")
+```
+
+# 8. Write outputs
+
+```{r write-outputs}
+# gcs2_serial.parquet: full schema per protocol L284-295.
+# Strict-filter to in-ICU charttimes (intime..outtime). The upstream pull at
+# Section 2 deliberately included `intime - 2h` rows to support Initial-GCS
+# triplet detection in Section 7 (matching Stage 1 G10); those rows must not
+# leak into the serial output that drives Stage 3 landmark / discharge / max
+# derivations.
+stay_window <- data.frame(
+  stay_id      = cohort_stays,
+  stay_intime  = cohort_ids$intime[liberal_idx],
+  stay_outtime = cohort_ids$outtime[liberal_idx]
+)
+n_pre_intime  <- sum(gcs_serial_wide$charttime <
+                       stay_window$stay_intime[
+                         match(gcs_serial_wide$stay_id, stay_window$stay_id)],
+                     na.rm = TRUE)
+n_post_outtime <- sum(gcs_serial_wide$charttime >
+                        stay_window$stay_outtime[
+                          match(gcs_serial_wide$stay_id, stay_window$stay_id)],
+                      na.rm = TRUE)
+cat("Pre-intime rows dropped from gcs2_serial:",  n_pre_intime,  "\n")
+cat("Post-outtime rows dropped from gcs2_serial:", n_post_outtime, "\n")
+
+gcs2_serial <- gcs_serial_wide |>
+  dplyr::inner_join(stay_window, by = "stay_id") |>
+  dplyr::filter(charttime >= stay_intime, charttime <= stay_outtime) |>
+  dplyr::select(subject_id, hadm_id, stay_id, charttime,
+    gcs_eye, gcs_verbal, gcs_motor, gcs_total,
+    gcs_eye_value_text, gcs_verbal_value_text, gcs_motor_value_text,
+    gcs_eye_untestable, gcs_verbal_untestable, gcs_motor_untestable,
+    gcs_has_untestable,
+    untestable_reason, communication_context,
+    intubated_at_time, sedated_at_time, analgesic_at_time,
+    location
+  )
+arrow::write_parquet(gcs2_serial, file.path(out_data_dir, "gcs2_serial.parquet"))
+cat("gcs2_serial.parquet rows:", nrow(gcs2_serial), "cols:", ncol(gcs2_serial), "\n")
+
+arrow::write_parquet(initial_gcs_cohort, file.path(out_data_dir, "initial_gcs_cohort.parquet"))
+cat("initial_gcs_cohort.parquet rows:", nrow(initial_gcs_cohort),
+    "cols:", ncol(initial_gcs_cohort), "\n")
+```
+
+# 9. Self-check
+
+```{r self-check}
+# untestable_reason ∈ {intubation, sedation_context, other, NA}
+ur_vals <- unique(gcs2_serial$untestable_reason)
+stopifnot(all(ur_vals %in% c("intubation", "sedation_context", "other", NA)))
+
+# communication_context ∈ {documented_aphasia, language_proxy, none}
+cc_vals <- unique(gcs2_serial$communication_context)
+stopifnot(all(cc_vals %in% c("documented_aphasia", "language_proxy", "none", NA)))
+
+# Initial GCS triplet count should match the G10 Initial-GCS flag count
+# (among screened stays), modulo edge cases.
+diff_g10 <- nrow(initial_gcs_cohort) - cohort_g10_pass
+if (abs(diff_g10) > 5) {
+  warning("Triplet count diverges significantly from G10 flag count: diff = ", diff_g10)
+}
+
+# All initial_gcs total in valid range [3,15]
+if (any(!is.na(initial_gcs_cohort$initial_gcs_total))) {
+  stopifnot(all(initial_gcs_cohort$initial_gcs_total >= 3 &
+                initial_gcs_cohort$initial_gcs_total <= 15, na.rm = TRUE))
+}
+
+cat("Stage 2 self-check: PASS\n")
+```
+
+```{r summary}
+summary_df <- data.frame(
+  metric = c(
+    "Cohort liberal stays input",
+    "derived_ventilator_setting rows",
+    "derived_oxygen_delivery rows",
+    "derived_ventilation invasive episodes",
+    "Raw GCS chartevents",
+    "Serial GCS unique charttimes",
+    "Initial GCS triplet found (same-charttime)",
+    "Initial GCS triplet found (±30min)",
+    "untestable count (any reason)",
+    "Initial GCS intubated_at_time = TRUE",
+    "Initial GCS sedated_at_time = TRUE",
+    "Initial GCS nmb_at_time = TRUE"
+  ),
+  value = c(
+    length(cohort_stays),
+    n_vs,
+    n_od,
+    sum(ventilation_summary$n_episodes[ventilation_summary$ventilation_status == "InvasiveVent"]),
+    nrow(gcs_raw),
+    nrow(gcs2_serial),
+    sum(initial_gcs_cohort$initial_triplet_mode == "same_charttime"),
+    sum(initial_gcs_cohort$initial_triplet_mode == "30min_span"),
+    sum(gcs2_serial$gcs_has_untestable, na.rm = TRUE),
+    sum(initial_gcs_cohort$initial_gcs_intubated, na.rm = TRUE),
+    sum(initial_gcs_cohort$initial_gcs_sedated, na.rm = TRUE),
+    sum(initial_gcs_cohort$initial_gcs_nmb, na.rm = TRUE)
+  ),
+  stringsAsFactors = FALSE
+)
+kable(summary_df, caption = "Stage 2 summary")
+```
+
+```{r cleanup}
+DBI::dbExecute(con, "DROP TABLE IF EXISTS _cohort_stays")
+DBI::dbExecute(con, "DROP TABLE IF EXISTS _gcs_charttimes")
+DBI::dbExecute(con, "DROP TABLE IF EXISTS derived_ventilation")
+DBI::dbExecute(con, "DROP TABLE IF EXISTS derived_oxygen_delivery")
+DBI::dbExecute(con, "DROP TABLE IF EXISTS derived_ventilator_setting")
+DBI::dbDisconnect(con, shutdown = TRUE)
+```

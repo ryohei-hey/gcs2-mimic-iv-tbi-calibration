@@ -1,0 +1,9 @@
+*.R text eol=lf
+*.qmd text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.sql text eol=lf
+*.sh text eol=lf
+*.csv text eol=lf
+*.Rproj text eol=lf

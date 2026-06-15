@@ -1,0 +1,26 @@
+project:
+  type: default
+  output-dir: ../../docs/reports/extraction
+  render:
+    - 00_setup.qmd
+    - 01_cohort.qmd
+    - 02_gcs_exposure_serial.qmd
+    - 03_outcomes_landmark.qmd
+    - 04_covariates.qmd
+    - 05_assemble.qmd
+
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: show
+    code-tools: true
+    df-print: paged
+    theme: cosmo
+    embed-resources: true
+
+execute:
+  echo: true
+  warning: true
+  error: true
+  freeze: false

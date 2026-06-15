@@ -1,0 +1,578 @@
+---
+title: "GCS2.0 Stage 3 — Outcomes & Landmark"
+subtitle: "Day 1-14 landmarks (intime+day*24h, ±12h), LOCF, ICU discharge GCS, favorable_day_K 4-series, mortality"
+date: today
+---
+
+<!--
+PURPOSE
+=======
+Stage 3 derives every neurologic-outcome variable used in Paper 1:
+
+  1. Day 1-14 landmark GCS — one row per (stay × day_n 1..14). For each
+     landmark time `intime + k*24h`, find the nearest complete triplet
+     within ±12h (drawn from the same `build_complete_triplet_pool()`
+     used at Stage 1/2). LOCF carry-forward fills `no_record` gaps for
+     the S4 sensitivity series.
+
+  2. ICU discharge GCS + last_pre_discharge — last complete triplet at
+     or before `outtime` per stay.
+
+  3. Primary composite (alive AND GCS_total >= 13 at ICU discharge) plus
+     a `_missing_unfav` variant (NA treated as unfavorable) and a
+     `_strict_full_recovery` variant (threshold = 15).
+
+  4. Landmark favorable_day_K for K ∈ {3, 7, 14}, four series each:
+     main / locf × threshold 13 / 15. See `compute_favorable_at_landmark()`
+     in helpers.R for the semantics.
+
+  5. gcs_max_during_icu over the same pre-event triplet pool.
+
+  6. Mortality outcomes: ICU expire, hospital expire, dod_30d, dod_1y.
+
+EVENT-AWARE FILTERING
+=====================
+The Stage 3 logic is unified around a single predicate for "this row
+represents a real in-ICU neurologic observation":
+
+   charttime <= outtime
+   AND  (deathtime is NA  OR  charttime <= deathtime)
+   AND  (dod      is NA  OR  deathtime is NOT NA  OR
+         as.Date(charttime) < as.Date(dod))
+
+The third clause is the dod-day fix: `dod` is Date-only, so on the date
+of death we can't tell pre- vs post-event from the timestamp. When
+`deathtime` is missing we treat the entire dod day as the event and
+exclude charts on that day; when `deathtime` is present we use it
+precisely instead. The same predicate is applied to landmark times
+themselves so a post-event landmark cannot be silently rescued by a
+nearby pre-event chart.
+
+INPUTS
+======
+  - `output/data/cohort_ids.parquet`         — cohort + intime/outtime
+  - `output/data/gcs2_serial.parquet`        — serial GCS (Stage 2)
+  - `output/data/initial_gcs_cohort.parquet` — Initial GCS (Stage 2)
+  - MIMIC-IV: `hosp_patients.dod`, `hosp_admissions.hospital_expire_flag`
+
+OUTPUTS
+=======
+  - `output/data/gcs2_landmark_daily.parquet`         — landmark frame
+  - `output/data/outcomes_cohort.parquet`             — outcomes per stay
+  - `output/data/icu_discharge_gcs_offset_qc.parquet` — discharge timing QC
+  - `output/reports/icu_discharge_gcs_offset_summary.csv` and `_hist.png`
+-->
+
+```{r setup, message=FALSE, warning=FALSE}
+suppressPackageStartupMessages({
+  library(DBI); library(duckdb); library(dplyr); library(tidyr)
+  library(arrow); library(lubridate); library(knitr); library(zoo)
+})
+source("R/db.R"); source("R/codelists.R"); source("R/helpers.R")
+
+project_root <- normalizePath("../..")
+out_data_dir <- file.path(project_root, "output", "data")
+out_reports_dir <- file.path(project_root, "output", "reports")
+
+log_decision <- function(stage, context, choice, rationale, user_action = "informational") {
+  row <- sprintf("| %s | %s | %s | %s | %s | %s |\n",
+                 format(Sys.time(), "%Y-%m-%d %H:%M"),
+                 stage, context, choice, rationale, user_action)
+  cat(row, file = file.path(out_reports_dir, "decisions_log.md"), append = TRUE)
+}
+
+cohort_ids   <- arrow::read_parquet(file.path(out_data_dir, "cohort_ids.parquet"))
+gcs2_serial  <- arrow::read_parquet(file.path(out_data_dir, "gcs2_serial.parquet"))
+initial_gcs  <- arrow::read_parquet(file.path(out_data_dir, "initial_gcs_cohort.parquet"))
+
+# (b)-ordering: outcomes are derived for the full screened set (G1–G7) so
+# that the GCS-missing selection analysis (eTable 8/10) has mortality and
+# outcome data on excluded patients. The final analytic cohort is fixed in
+# Stage 5 as eligible (G1–G9) ∧ G10 (complete Initial GCS).
+cohort_meta <- cohort_ids |>
+  dplyr::filter(screened_member_liberal) |>
+  dplyr::select(subject_id, hadm_id, stay_id, intime, outtime, deathtime,
+                admittime, dischtime)
+
+# Pull patients.dod for mortality calculations
+con <- connect_mimic()
+subjects_sql <- paste(unique(cohort_meta$subject_id), collapse = ",")
+pat_dod <- DBI::dbGetQuery(con, sprintf("
+  SELECT subject_id, dod FROM hosp_patients WHERE subject_id IN (%s)
+", subjects_sql))
+hosp_admit <- DBI::dbGetQuery(con, sprintf("
+  SELECT hadm_id, hospital_expire_flag FROM hosp_admissions
+  WHERE hadm_id IN (%s)
+", paste(unique(cohort_meta$hadm_id), collapse = ",")))
+DBI::dbDisconnect(con, shutdown = TRUE)
+
+cohort_meta <- cohort_meta |>
+  dplyr::left_join(pat_dod, by = "subject_id") |>
+  dplyr::left_join(hosp_admit, by = "hadm_id") |>
+  # What: cast hospital_expire_flag from integer (0/1) to logical (FALSE/TRUE).
+  # Why: MIMIC-IV `hosp_admissions.hospital_expire_flag` is stored as a
+  # smallint, while the other mortality indicators we build here
+  # (icu_expire_flag, dod_30d, dod_1y) are R-side logicals generated by
+  # comparisons such as `!is.na(deathtime) & ...`. Keeping the four mortality
+  # outcomes in the same type prevents downstream factor()/case_when() calls
+  # from silently coercing 0/1 to character "0"/"1" and producing NA when
+  # matched against levels = c(FALSE, TRUE) (this was the root cause of the
+  # all-missing Hospital mortality row in Table 1).
+  dplyr::mutate(hospital_expire_flag = as.logical(hospital_expire_flag))
+cat("Cohort meta rows:", nrow(cohort_meta), "\n")
+stopifnot(is.logical(cohort_meta$hospital_expire_flag))
+```
+
+# 1. Generate landmark frame (1 row per stay × day_n 1..14)
+
+```{r landmark-frame}
+landmark_frame <- tidyr::expand_grid(
+  cohort_meta |> dplyr::select(subject_id, hadm_id, stay_id, intime, outtime,
+                               deathtime, dod, hospital_expire_flag),
+  day_n = 1:14
+) |>
+  dplyr::mutate(landmark_time = landmark_time(intime, day_n))
+cat("Landmark frame rows:", nrow(landmark_frame),
+    "(expected:", nrow(cohort_meta) * 14, ")\n")
+```
+
+# 2. Pick closest GCS triplet in landmark ±12h window
+
+For each landmark, find rows in `gcs2_serial` (cohort stays, complete triplet)
+within ±12h. Pick the one nearest to `landmark_time` (tie → smaller `day_n`
+via outer iteration ordering).
+
+Two consistency fixes applied here:
+
+1. **Complete-triplet pool now matches Stage 1/2** — Cohort gate G8 and Stage 2
+   Initial-GCS accept both same-`charttime` triplets and ±30 min synthesized
+   triplets, so we use `build_complete_triplet_pool()` instead of only
+   same-`charttime` rows. This keeps landmark, ICU-discharge and max-GCS
+   eligibility consistent with the cohort definition.
+2. **No post-event "observed"** — A landmark falling after `outtime`,
+   `deathtime`, or `dod` cannot be observed by construction; and a GCS chart
+   that itself falls after these event times cannot represent in-ICU
+   neurologic status. We exclude both before the nearest-match step so the
+   downstream `unobserved_reason` ∈ {died, discharged_alive} classification
+   is reached rather than silently overridden by a stale chart row.
+
+```{r landmark-pick}
+# Build pool of complete triplets (same-time OR ±30 min) aligned with
+# Stage 1/2 spec, then restrict to charts that actually fall inside the
+# stay (charttime <= outtime AND <= deathtime AND <= dod).
+gcs_complete <- build_complete_triplet_pool(gcs2_serial, span_min = 30L) |>
+  dplyr::select(stay_id, charttime, gcs_eye, gcs_verbal, gcs_motor, gcs_total,
+                gcs_eye_untestable, gcs_verbal_untestable, gcs_motor_untestable,
+                gcs_has_untestable, untestable_reason)
+cat("Complete-triplet pool rows (same-time + 30min):", nrow(gcs_complete), "\n")
+
+gcs_complete_pre_event <- gcs_complete |>
+  dplyr::inner_join(
+    cohort_meta |> dplyr::select(stay_id, outtime, deathtime, dod),
+    by = "stay_id"
+  ) |>
+  # Pre-event predicate:
+  #   1. `charttime <= outtime`           — must be in-ICU.
+  #   2. `charttime <= deathtime`         — when deathtime is known (in-hospital
+  #      death), use it; this is precise to the minute.
+  #   3. `as.Date(charttime) < as.Date(dod)` — applies ONLY when deathtime is
+  #      NA (post-discharge death). dod is Date-only, so we cannot tell the
+  #      hour of death on dod day; the safer choice is to exclude charts on
+  #      dod itself rather than treat a possibly post-mortem chart as
+  #      observed. Mirrors the `classify_neurologic_state` ordering, which
+  #      already routes `is.na(deathtime) & landmark_time >= dod` to "died".
+  #   When deathtime IS known, the precise filter handles dod-day charts
+  #   correctly, so the dod-date term is bypassed (`!is.na(deathtime)` clause).
+  dplyr::filter(
+    charttime <= outtime,
+    is.na(deathtime) | charttime <= deathtime,
+    is.na(dod) | !is.na(deathtime) | as.Date(charttime) < as.Date(dod)
+  ) |>
+  dplyr::select(-outtime, -deathtime, -dod)
+cat("Pre-event triplet pool rows:", nrow(gcs_complete_pre_event), "\n")
+
+# Per landmark: find best match within ±12h, but ONLY when the landmark
+# itself is pre-event (otherwise it must classify as discharged_alive / died).
+# Same dod-day handling as above: when deathtime is NA, exclude landmark on
+# dod day so the classifier's `landmark_after_dod` branch fires (→ "died")
+# instead of `observed` silently winning.
+landmark_x_gcs <- landmark_frame |>
+  dplyr::select(stay_id, day_n, landmark_time, outtime, deathtime, dod) |>
+  dplyr::filter(
+    landmark_time <= outtime,
+    is.na(deathtime) | landmark_time <= deathtime,
+    is.na(dod) | !is.na(deathtime) | as.Date(landmark_time) < as.Date(dod)
+  ) |>
+  dplyr::inner_join(gcs_complete_pre_event, by = "stay_id",
+                    relationship = "many-to-many") |>
+  dplyr::filter(charttime >= landmark_time - lubridate::hours(12),
+                charttime <= landmark_time + lubridate::hours(12)) |>
+  dplyr::mutate(diff_sec = abs(as.numeric(charttime - landmark_time, units = "secs"))) |>
+  dplyr::group_by(stay_id, day_n) |>
+  dplyr::slice_min(diff_sec, n = 1, with_ties = FALSE) |>
+  dplyr::ungroup() |>
+  dplyr::select(-diff_sec, -landmark_time, -outtime, -deathtime, -dod)
+
+landmark_complete <- landmark_frame |>
+  dplyr::left_join(landmark_x_gcs, by = c("stay_id", "day_n"))
+
+cat("Landmark pick rows:", nrow(landmark_complete),
+    "(expect = cohort N × 14 =", nrow(cohort_meta) * 14, ")\n")
+```
+
+# 3. Classify observed / unobserved_reason / neurologic_state
+
+```{r unobserved-reason}
+landmark_complete <- landmark_complete |>
+  dplyr::mutate(
+    observed = !is.na(charttime),
+    # Determine which event occurred first relative to landmark_time
+    landmark_after_outtime = landmark_time >= outtime,
+    landmark_after_deathtime = !is.na(deathtime) & landmark_time >= deathtime,
+    landmark_after_dod = is.na(deathtime) & !is.na(dod) &
+                         as.Date(landmark_time) >= as.Date(dod),
+    unobserved_reason = dplyr::case_when(
+      observed                                     ~ NA_character_,
+      landmark_after_deathtime                     ~ "died",
+      landmark_after_dod                           ~ "died",
+      landmark_after_outtime                       ~ "discharged_alive",
+      TRUE                                          ~ "no_record"
+    ),
+    neurologic_state = classify_neurologic_state(observed, gcs_total, unobserved_reason)
+  )
+cat("unobserved_reason distribution among unobserved rows:\n")
+print(table(landmark_complete$unobserved_reason, useNA = "ifany"))
+```
+
+# 4. LOCF (helpers.R::apply_locf_landmark)
+
+```{r locf}
+landmark_with_locf <- apply_locf_landmark(landmark_complete)
+cat("locf_imputed rows:", sum(landmark_with_locf$locf_imputed, na.rm = TRUE), "\n")
+```
+
+# 5. Write gcs2_landmark_daily.parquet
+
+```{r write-landmark}
+gcs2_landmark_daily <- landmark_with_locf |>
+  dplyr::select(subject_id, hadm_id, stay_id,
+                day_n, landmark_time,
+                gcs_eye, gcs_verbal, gcs_motor, gcs_total,
+                gcs_eye_untestable, gcs_verbal_untestable, gcs_motor_untestable,
+                gcs_has_untestable,
+                charttime, observed, unobserved_reason, neurologic_state,
+                # LOCF (S4 sensitivity)
+                gcs_eye_locf, gcs_verbal_locf, gcs_motor_locf, gcs_total_locf,
+                locf_source_charttime, locf_imputed)
+
+arrow::write_parquet(gcs2_landmark_daily,
+                     file.path(out_data_dir, "gcs2_landmark_daily.parquet"))
+cat("gcs2_landmark_daily.parquet rows:", nrow(gcs2_landmark_daily),
+    "cols:", ncol(gcs2_landmark_daily), "\n")
+```
+
+# 6. ICU discharge GCS + last_pre_discharge
+
+Per stay: latest complete triplet (same-`charttime` OR ±30 min synthesized) at
+or before `outtime` AND before death (`deathtime` / `dod`). Sourced from the
+same `gcs_complete_pre_event` pool used for landmarks so all derivations stay
+internally consistent.
+
+```{r discharge-gcs}
+icu_dc_gcs <- gcs_complete_pre_event |>
+  dplyr::inner_join(cohort_meta |> dplyr::select(stay_id, outtime),
+                    by = "stay_id") |>
+  dplyr::filter(charttime <= outtime) |>
+  dplyr::group_by(stay_id) |>
+  dplyr::slice_max(charttime, n = 1, with_ties = FALSE) |>
+  dplyr::ungroup() |>
+  dplyr::transmute(
+    stay_id,
+    gcs_icu_discharge_eye    = gcs_eye,
+    gcs_icu_discharge_verbal = gcs_verbal,
+    gcs_icu_discharge_motor  = gcs_motor,
+    gcs_icu_discharge_total  = gcs_total,
+    gcs_icu_discharge_charttime = charttime
+  )
+
+# last_pre_discharge GCS: per protocol L398 it is the last observed GCS pre-discharge,
+# which is the same as discharge GCS in this implementation (we use last complete triplet ≤ outtime).
+last_pre_discharge <- icu_dc_gcs |>
+  dplyr::transmute(
+    stay_id,
+    gcs_eye_last_pre_discharge    = gcs_icu_discharge_eye,
+    gcs_verbal_last_pre_discharge = gcs_icu_discharge_verbal,
+    gcs_motor_last_pre_discharge  = gcs_icu_discharge_motor,
+    gcs_total_last_pre_discharge  = gcs_icu_discharge_total
+  )
+
+cat("Stays with ICU discharge GCS triplet:", nrow(icu_dc_gcs),
+    "(missing:", nrow(cohort_meta) - nrow(icu_dc_gcs), ")\n")
+```
+
+# 7. ICU discharge GCS timing QC (not for manuscript display)
+
+```{r discharge-gcs-offset-qc}
+icu_dc_gcs_offset_qc <- cohort_meta |>
+  dplyr::select(subject_id, hadm_id, stay_id, outtime) |>
+  dplyr::left_join(icu_dc_gcs, by = "stay_id") |>
+  dplyr::mutate(
+    gcs_icu_discharge_offset_from_outtime_min = as.numeric(
+      outtime - gcs_icu_discharge_charttime, units = "mins"),
+    gcs_icu_discharge_offset_from_outtime_h =
+      gcs_icu_discharge_offset_from_outtime_min / 60
+  )
+
+arrow::write_parquet(
+  icu_dc_gcs_offset_qc,
+  file.path(out_data_dir, "icu_discharge_gcs_offset_qc.parquet")
+)
+
+safe_min <- function(x) if (all(is.na(x))) NA_real_ else min(x, na.rm = TRUE)
+safe_max <- function(x) if (all(is.na(x))) NA_real_ else max(x, na.rm = TRUE)
+safe_median <- function(x) if (all(is.na(x))) NA_real_ else median(x, na.rm = TRUE)
+safe_quantile <- function(x, p) {
+  if (all(is.na(x))) NA_real_ else as.numeric(quantile(x, p, na.rm = TRUE))
+}
+
+icu_dc_gcs_offset_summary <- icu_dc_gcs_offset_qc |>
+  dplyr::summarise(
+    n_total = dplyr::n(),
+    n_with_discharge_gcs = sum(!is.na(gcs_icu_discharge_charttime)),
+    n_missing_discharge_gcs = sum(is.na(gcs_icu_discharge_charttime)),
+    min_offset_h = safe_min(gcs_icu_discharge_offset_from_outtime_h),
+    median_offset_h = safe_median(gcs_icu_discharge_offset_from_outtime_h),
+    p25_offset_h = safe_quantile(gcs_icu_discharge_offset_from_outtime_h, 0.25),
+    p75_offset_h = safe_quantile(gcs_icu_discharge_offset_from_outtime_h, 0.75),
+    max_offset_h = safe_max(gcs_icu_discharge_offset_from_outtime_h)
+  )
+write.csv(
+  icu_dc_gcs_offset_summary,
+  file.path(out_reports_dir, "icu_discharge_gcs_offset_summary.csv"),
+  row.names = FALSE
+)
+
+offset_values <- icu_dc_gcs_offset_qc$gcs_icu_discharge_offset_from_outtime_h
+offset_values <- offset_values[!is.na(offset_values)]
+if (length(offset_values) > 0) {
+  png(file.path(out_reports_dir, "icu_discharge_gcs_offset_hist.png"),
+      width = 1200, height = 800, res = 150)
+  hist(
+    offset_values,
+    breaks = 50,
+    main = "ICU discharge GCS timing QC",
+    xlab = "Hours from last complete GCS triplet to ICU outtime"
+  )
+  dev.off()
+} else {
+  log_decision(
+    stage = "3", context = "ICU discharge GCS offset histogram",
+    choice = "Histogram not produced because no discharge GCS offset values were available.",
+    rationale = "All cohort members were missing a complete pre-outtime discharge GCS triplet.",
+    user_action = "confirm"
+  )
+}
+
+stopifnot(all(is.na(icu_dc_gcs_offset_qc$gcs_icu_discharge_charttime) |
+              icu_dc_gcs_offset_qc$gcs_icu_discharge_charttime <=
+                icu_dc_gcs_offset_qc$outtime))
+kable(icu_dc_gcs_offset_summary,
+      caption = "ICU discharge GCS offset from outtime (QC only)")
+```
+
+# 8. Primary composite (ICU discharge) + S9 sensitivity
+
+```{r primary-composite}
+# Mortality flags
+cohort_meta <- cohort_meta |>
+  dplyr::mutate(
+    icu_expire_flag = !is.na(deathtime) & deathtime >= intime & deathtime <= outtime,
+    icu_los_days   = as.numeric(difftime(outtime, intime, units = "days")),
+    # dod is Date-only in MIMIC; compare Date to Date so admission-day deaths count as day 0.
+    dod_days_from_admit = as.numeric(as.Date(dod) - as.Date(admittime)),
+    dod_30d = !is.na(dod) & dod_days_from_admit >= 0 & dod_days_from_admit <= 30,
+    dod_1y  = !is.na(dod) & dod_days_from_admit >= 0 & dod_days_from_admit <= 365
+  )
+
+outcomes_cohort <- cohort_meta |>
+  dplyr::left_join(icu_dc_gcs, by = "stay_id") |>
+  dplyr::left_join(last_pre_discharge, by = "stay_id") |>
+  dplyr::mutate(
+    gcs_icu_discharge_missing = is.na(gcs_icu_discharge_total),
+    # Primary composite (3-value: TRUE / FALSE / NA)
+    primary_composite_favorable_icu_dc = dplyr::case_when(
+      icu_expire_flag                                            ~ FALSE,                          # died = unfavorable
+      !icu_expire_flag & is.na(gcs_icu_discharge_total)           ~ NA,                             # survivor missing GCS
+      !icu_expire_flag & gcs_icu_discharge_total >= 13            ~ TRUE,
+      !icu_expire_flag & gcs_icu_discharge_total <= 12            ~ FALSE,
+      TRUE                                                        ~ NA
+    ),
+    primary_composite_favorable_icu_dc_missing_unfav = dplyr::if_else(
+      is.na(primary_composite_favorable_icu_dc),
+      FALSE,
+      primary_composite_favorable_icu_dc
+    ),
+    primary_composite_strict_full_recovery = dplyr::case_when(
+      icu_expire_flag                                            ~ FALSE,
+      !icu_expire_flag & is.na(gcs_icu_discharge_total)           ~ NA,
+      !icu_expire_flag & gcs_icu_discharge_total == 15            ~ TRUE,
+      TRUE                                                        ~ FALSE
+    )
+  )
+
+cat("primary_composite_favorable_icu_dc:\n")
+print(table(outcomes_cohort$primary_composite_favorable_icu_dc, useNA = "ifany"))
+cat("\nprimary_composite_favorable_icu_dc_missing_unfav:\n")
+print(table(outcomes_cohort$primary_composite_favorable_icu_dc_missing_unfav))
+```
+
+# 9. Day-3/7/14 favorable (4 series, Fix 3)
+
+```{r favorable-day}
+# Pull Day 3/7/14 rows from landmark, join with last_pre_discharge
+fav_input <- gcs2_landmark_daily |>
+  dplyr::filter(day_n %in% c(3, 7, 14)) |>
+  dplyr::left_join(last_pre_discharge, by = "stay_id")
+
+fav_calc <- fav_input |>
+  dplyr::mutate(
+    fav_main = compute_favorable_at_landmark(
+      observed, unobserved_reason, gcs_total, gcs_total_locf, gcs_total_last_pre_discharge,
+      mode = "main", threshold = 13L),
+    fav_locf = compute_favorable_at_landmark(
+      observed, unobserved_reason, gcs_total, gcs_total_locf, gcs_total_last_pre_discharge,
+      mode = "locf", threshold = 13L),
+    fav_main_strict15 = compute_favorable_at_landmark(
+      observed, unobserved_reason, gcs_total, gcs_total_locf, gcs_total_last_pre_discharge,
+      mode = "main", threshold = 15L),
+    fav_locf_strict15 = compute_favorable_at_landmark(
+      observed, unobserved_reason, gcs_total, gcs_total_locf, gcs_total_last_pre_discharge,
+      mode = "locf", threshold = 15L)
+  ) |>
+  dplyr::select(stay_id, day_n, fav_main, fav_locf, fav_main_strict15, fav_locf_strict15) |>
+  tidyr::pivot_wider(names_from = day_n,
+                     values_from = c(fav_main, fav_locf, fav_main_strict15, fav_locf_strict15),
+                     names_glue = "favorable_day_{day_n}_{.value}") |>
+  dplyr::rename_with(~ sub("fav_", "", .x)) |>
+  dplyr::rename_with(~ sub("favorable_day_(\\d+)_main$", "favorable_day_\\1_main", .x)) |>
+  dplyr::rename_with(~ sub("favorable_day_(\\d+)_locf$", "favorable_day_\\1_locf", .x))
+
+# Rename to expected column names exactly
+existing_names <- names(fav_calc)
+rename_map <- c(
+  "favorable_day_3_main" = "favorable_day_3_main",
+  "favorable_day_7_main" = "favorable_day_7_main",
+  "favorable_day_14_main" = "favorable_day_14_main",
+  "favorable_day_3_locf" = "favorable_day_3_locf",
+  "favorable_day_7_locf" = "favorable_day_7_locf",
+  "favorable_day_14_locf" = "favorable_day_14_locf",
+  "favorable_day_3_main_strict15" = "favorable_day_3_main_strict15",
+  "favorable_day_7_main_strict15" = "favorable_day_7_main_strict15",
+  "favorable_day_14_main_strict15" = "favorable_day_14_main_strict15",
+  "favorable_day_3_locf_strict15" = "favorable_day_3_locf_strict15",
+  "favorable_day_7_locf_strict15" = "favorable_day_7_locf_strict15",
+  "favorable_day_14_locf_strict15" = "favorable_day_14_locf_strict15"
+)
+cat("Computed favorable_day_K columns (sample):\n")
+print(head(fav_calc))
+cat("\nColumn names produced:", paste(setdiff(names(fav_calc), "stay_id"), collapse = ", "), "\n")
+```
+
+# 10. gcs_max_during_icu
+
+Use the pre-event triplet pool so the max is taken over the same eligible rows
+that drive landmark and discharge derivations (Stage 1/2 ±30 min spec; charts
+before `outtime` and before death).
+
+```{r gcs-max}
+gcs_max <- gcs_complete_pre_event |>
+  dplyr::group_by(stay_id) |>
+  dplyr::summarise(gcs_max_during_icu = suppressWarnings(max(gcs_total, na.rm = TRUE)),
+                   .groups = "drop") |>
+  dplyr::mutate(gcs_max_during_icu = ifelse(is.infinite(gcs_max_during_icu),
+                                            NA_integer_,
+                                            as.integer(gcs_max_during_icu)))
+```
+
+# 11. Assemble outcomes_cohort
+
+```{r assemble-outcomes}
+outcomes_cohort <- outcomes_cohort |>
+  dplyr::left_join(fav_calc, by = "stay_id") |>
+  dplyr::left_join(gcs_max, by = "stay_id") |>
+  dplyr::select(
+    subject_id, hadm_id, stay_id,
+    # Discharge GCS
+    gcs_icu_discharge_eye, gcs_icu_discharge_verbal, gcs_icu_discharge_motor,
+    gcs_icu_discharge_total, gcs_icu_discharge_charttime, gcs_icu_discharge_missing,
+    # last_pre_discharge
+    gcs_eye_last_pre_discharge, gcs_verbal_last_pre_discharge,
+    gcs_motor_last_pre_discharge, gcs_total_last_pre_discharge,
+    # Primary composite
+    primary_composite_favorable_icu_dc,
+    primary_composite_favorable_icu_dc_missing_unfav,
+    primary_composite_strict_full_recovery,
+    # Landmark favorable (4 series × Day 3/7/14)
+    favorable_day_3_main, favorable_day_7_main, favorable_day_14_main,
+    favorable_day_3_locf, favorable_day_7_locf, favorable_day_14_locf,
+    favorable_day_3_main_strict15, favorable_day_7_main_strict15, favorable_day_14_main_strict15,
+    favorable_day_3_locf_strict15, favorable_day_7_locf_strict15, favorable_day_14_locf_strict15,
+    # Other outcomes
+    gcs_max_during_icu, icu_los_days,
+    icu_expire_flag, hospital_expire_flag, dod_30d, dod_1y
+  )
+
+arrow::write_parquet(outcomes_cohort, file.path(out_data_dir, "outcomes_cohort.parquet"))
+cat("outcomes_cohort.parquet rows:", nrow(outcomes_cohort),
+    "cols:", ncol(outcomes_cohort), "\n")
+```
+
+# 12. Self-check
+
+```{r self-check}
+# Landmark rows = cohort N × 14
+stopifnot(nrow(gcs2_landmark_daily) == nrow(cohort_meta) * 14)
+
+# All stays have day_n 1..14 complete
+stays_x_days <- gcs2_landmark_daily |>
+  dplyr::count(stay_id) |>
+  dplyr::pull(n)
+stopifnot(all(stays_x_days == 14))
+
+# LOCF: rows where unobserved_reason ∈ {discharged_alive, died} should have gcs_total_locf = NA
+post_event <- gcs2_landmark_daily |>
+  dplyr::filter(unobserved_reason %in% c("discharged_alive", "died"))
+if (nrow(post_event) > 0) {
+  stopifnot(all(is.na(post_event$gcs_total_locf)))
+}
+
+# primary_composite values ∈ {TRUE, FALSE, NA}
+pcv <- unique(outcomes_cohort$primary_composite_favorable_icu_dc)
+stopifnot(all(pcv %in% c(TRUE, FALSE, NA)))
+
+# _missing_unfav has no NA
+stopifnot(!any(is.na(outcomes_cohort$primary_composite_favorable_icu_dc_missing_unfav)))
+
+# All required favorable_day columns exist
+fav_required <- c("favorable_day_3_main","favorable_day_7_main","favorable_day_14_main",
+                  "favorable_day_3_locf","favorable_day_7_locf","favorable_day_14_locf",
+                  "favorable_day_3_main_strict15","favorable_day_7_main_strict15","favorable_day_14_main_strict15",
+                  "favorable_day_3_locf_strict15","favorable_day_7_locf_strict15","favorable_day_14_locf_strict15")
+missing_fav <- setdiff(fav_required, names(outcomes_cohort))
+if (length(missing_fav) > 0) stop("Missing favorable cols: ", paste(missing_fav, collapse=", "))
+
+cat("Stage 3 self-check: PASS\n")
+```
+
+```{r summary}
+ns_dist <- table(gcs2_landmark_daily$neurologic_state, useNA = "ifany")
+print(ns_dist)
+cat("\nPrimary composite favorable (TRUE):",
+    sum(outcomes_cohort$primary_composite_favorable_icu_dc, na.rm = TRUE), "\n")
+cat("Primary composite NA (survivor without discharge GCS):",
+    sum(is.na(outcomes_cohort$primary_composite_favorable_icu_dc)), "\n")
+cat("ICU mortality:", sum(outcomes_cohort$icu_expire_flag, na.rm = TRUE), "\n")
+cat("Hospital mortality:", sum(outcomes_cohort$hospital_expire_flag, na.rm = TRUE), "\n")
+cat("30-day mortality:", sum(outcomes_cohort$dod_30d, na.rm = TRUE), "\n")
+cat("1-year mortality:", sum(outcomes_cohort$dod_1y, na.rm = TRUE), "\n")
+```

@@ -1,0 +1,755 @@
+---
+title: "GCS2.0 Stage 1 — Cohort: CONSORT screening gates G0-G7 (+ G10 Initial-GCS flag)"
+subtitle: "Extended cohort (strict + liberal) with first-stay-before-GCS ordering"
+date: today
+---
+
+<!--
+PURPOSE
+=======
+Stage 1 builds the SCREENED cohort by passing each MIMIC-IV ICU stay
+through the clinical-screening gates G1-G7:
+
+  G1 — Adult (anchor_age >= 18)
+  G2 — Admitted via the ED (joined through `ed_edstays`)
+  G3 — TBI ICD diagnosis (`hosp_diagnoses_icd` OR `ed_diagnosis`)
+  G4 — Any ICU stay (`icu_icustays`)
+  G5 — First ICU care unit in the acute-care whitelist (MICU, MICU/SICU,
+       SICU, TSICU, Neuro SICU, Neurology) — see `icu_type_whitelist` in
+       codelists.R for the authoritative list
+  G6 — NOT polytrauma — runs in two flavors:
+         * strict   = AIS-4-plus extracranial body region
+         * liberal  = strict relaxed for 3-6 rib fractures only
+  G7 — First qualifying ICU stay per subject (one row per patient)
+
+The remaining gates are finalized in later stages, AFTER Head AIS is
+derived in Stage 4, so that GCS-completeness is the LAST gate (scientific
+ordering "(b)": severity / competing-cause are clinical eligibility and
+must precede the exposure-availability gate):
+
+  G8  — Head AIS >= 2 (ICDPIC-R approximate proxy)        [applied Stage 5]
+  G9  — No ED-only non-TBI competing cause among Head      [applied Stage 5]
+        AIS 2 stays
+  G10 — Initial GCS triplet (numeric E + V + M) exists in  [flag computed
+        `intime ± 2h` with a max span of 30 min -- the      here, applied as
+        analytic-cohort-defining gate                       the final gate
+                                                            in Stage 5]
+
+KEY: Stage 1 retains EVERY G7-passing first stay regardless of GCS
+availability. The `gate_g10_initial_gcs` flag is computed here but is NOT
+used for membership at this stage. This is required for the GCS-missing
+selection analysis: the eligible cohort (G1-G9) is the selection
+denominator, and the primary analytic cohort is eligible ∧ G10.
+
+The output is two screened tracks that share G1-G5, G7 but differ on G6:
+the strict track seeds the primary analysis population and the liberal
+("extended") track drives Fix-2 sensitivity. Stage 1 writes both as a
+single `cohort_ids.parquet` carrying boolean `screened_member_strict` and
+`screened_member_liberal` flags plus the `gate_g10_initial_gcs` flag.
+
+Stage 1 also pre-computes a `mechanism_pre` column (Blunt / Penetrating)
+that Stage 4 refines into the published `mechanism` covariate.
+
+INPUTS
+======
+  - MIMIC-IV core tables (`hosp_patients`, `hosp_admissions`,
+    `hosp_diagnoses_icd`, `icu_icustays`, `icu_chartevents`,
+    `ed_edstays`, `ed_diagnosis`)
+  - `codelists.R` (ICU whitelist, TBI ICD prefixes, polytrauma ICD lists,
+    penetrating-mechanism E-codes)
+
+OUTPUTS
+=======
+  - `output/data/cohort_ids.parquet`         — extended SCREENED cohort
+                                              (one row per liberal-screened
+                                              G1-G7 stay, with all gate
+                                              flags incl. the gate_g10
+                                              Initial-GCS flag, demographics,
+                                              recoded stratification axes,
+                                              and `mechanism_pre`)
+  - `output/data/attrition.parquet`          — gate-by-gate counts for the
+                                              CONSORT attrition table
+  - `output/data/attrition_figure1.parquet`  — Figure 1 input
+
+KEY DECISIONS
+=============
+  - G7 is applied to the LIBERAL track, not the strict track. If we picked
+    "first stay" from the strict cohort only, a patient whose first
+    qualifying stay was liberal-only (3-6 rib fractures) and whose second
+    stay was strict would silently be reassigned to their later stay,
+    which would no longer be the "first measurable TBI ICU admission."
+  - G10's ±30 min triplet check is exhaustive: for each Eye row in
+    `intime ± 2h`, every (Verbal, Motor) pair within ±30 min of E is
+    tested. The earlier "nearest V then nearest M" shortcut missed some
+    valid triplets and is no longer used.
+-->
+
+```{r setup, message=FALSE, warning=FALSE}
+suppressPackageStartupMessages({
+  library(DBI)
+  library(duckdb)
+  library(dplyr)
+  library(tidyr)
+  library(arrow)
+  library(lubridate)
+  library(knitr)
+})
+source("R/db.R")
+source("R/codelists.R")
+source("R/helpers.R")
+
+project_root <- normalizePath("../..")
+out_data_dir <- file.path(project_root, "output", "data")
+out_reports_dir <- file.path(project_root, "output", "reports")
+
+log_decision <- function(stage, context, choice, rationale, user_action = "informational") {
+  log_path <- file.path(out_reports_dir, "decisions_log.md")
+  row <- sprintf(
+    "| %s | %s | %s | %s | %s | %s |\n",
+    format(Sys.time(), "%Y-%m-%d %H:%M"),
+    stage, context, choice, rationale, user_action
+  )
+  cat(row, file = log_path, append = TRUE)
+}
+
+con <- connect_mimic()
+```
+
+# 1. Build base candidate set (G0 → G5)
+
+Pre-filter via SQL: adults via ED route with ICU stay in whitelisted unit.
+
+```{r base-candidates}
+whitelist_sql <- paste(sprintf("'%s'", icu_type_whitelist), collapse = ", ")
+
+base_q <- sprintf("
+  WITH ed_route_adm AS (
+    SELECT DISTINCT a.subject_id, a.hadm_id,
+           a.admittime, a.dischtime, a.race, a.language, a.insurance,
+           a.hospital_expire_flag, a.deathtime
+    FROM hosp_admissions a
+    INNER JOIN ed_edstays e ON a.hadm_id = e.hadm_id
+  ),
+  ed_window AS (
+    SELECT hadm_id, MIN(intime) AS ed_intime, MAX(outtime) AS ed_outtime
+    FROM ed_edstays
+    GROUP BY hadm_id
+  )
+  SELECT p.subject_id, p.gender, p.anchor_age, p.anchor_year, p.dod,
+         a.hadm_id, a.admittime, a.dischtime, a.race, a.language, a.insurance,
+         a.hospital_expire_flag, a.deathtime,
+         ew.ed_intime, ew.ed_outtime,
+         i.stay_id, i.intime, i.outtime, i.first_careunit,
+         (a.subject_id IS NOT NULL)::BOOLEAN AS gate_g2_ed_route,
+         (p.anchor_age >= 18)::BOOLEAN       AS gate_g1_adult,
+         (i.first_careunit IN (%s))::BOOLEAN AS gate_g5_icu_type
+  FROM hosp_patients p
+  INNER JOIN ed_route_adm a ON p.subject_id = a.subject_id
+  LEFT  JOIN ed_window  ew ON ew.hadm_id = a.hadm_id
+  INNER JOIN icu_icustays i ON i.hadm_id = a.hadm_id
+", whitelist_sql)
+
+base <- DBI::dbGetQuery(con, base_q)
+cat("Base candidate stays after G1 (adult) + G2 (ED-route) + G4 (ICU stay):", nrow(base), "\n")
+cat("Distinct subjects:", length(unique(base$subject_id)), "\n")
+```
+
+# 2. G3 — TBI ICD diagnosis
+
+`hosp_diagnoses_icd` OR `ed_diagnosis` any seq_num.
+
+```{r g3-tbi}
+tbi_clause <- tbi_icd_clause(
+  col_code = "icd_code", col_version = "icd_version"
+)
+
+# hadm_ids with TBI in hosp_diagnoses_icd
+tbi_hosp <- DBI::dbGetQuery(con, sprintf("
+  SELECT DISTINCT hadm_id
+  FROM hosp_diagnoses_icd
+  WHERE %s
+", tbi_clause))
+
+# hadm_ids with TBI in ed_diagnosis (via ed_edstays join; ed_diagnosis links by stay_id only)
+tbi_ed <- DBI::dbGetQuery(con, sprintf("
+  SELECT DISTINCT e.hadm_id
+  FROM ed_diagnosis ed
+  INNER JOIN ed_edstays e ON ed.stay_id = e.stay_id
+  WHERE e.hadm_id IS NOT NULL AND %s
+", tbi_icd_clause(col_code = "ed.icd_code", col_version = "ed.icd_version")))
+
+tbi_hadms <- union(tbi_hosp$hadm_id, tbi_ed$hadm_id)
+cat("hadms with TBI ICD (hosp or ED):", length(tbi_hadms), "\n")
+
+base$gate_g3_tbi_icd <- base$hadm_id %in% tbi_hadms
+base$gate_g4_icu     <- !is.na(base$stay_id)  # by construction TRUE
+```
+
+# 3. G6 — Polytrauma strict + liberal
+
+Per-hadm extracranial AIS-equivalent ICD proxy. Pass gate = absence of polytrauma codes.
+
+```{r g6-polytrauma}
+poly_strict_clause <- icd_versioned_clause(
+  icd9_prefixes  = polytrauma_all_icd9_strict,
+  icd10_prefixes = polytrauma_all_icd10_strict
+)
+poly_liberal_clause <- icd_versioned_clause(
+  icd9_prefixes  = polytrauma_all_icd9_liberal,
+  icd10_prefixes = polytrauma_all_icd10_liberal
+)
+
+poly_strict_hadms <- DBI::dbGetQuery(con, sprintf("
+  SELECT DISTINCT hadm_id FROM hosp_diagnoses_icd WHERE %s
+", poly_strict_clause))$hadm_id
+
+poly_liberal_hadms <- DBI::dbGetQuery(con, sprintf("
+  SELECT DISTINCT hadm_id FROM hosp_diagnoses_icd WHERE %s
+", poly_liberal_clause))$hadm_id
+
+# Per body region flags (for downstream sensitivity analyses)
+region_flags <- function(icd9_pfx, icd10_pfx, region_name) {
+  cls <- icd_versioned_clause(icd9_prefixes = icd9_pfx, icd10_prefixes = icd10_pfx)
+  q <- sprintf("SELECT DISTINCT hadm_id, TRUE::BOOLEAN AS hit FROM hosp_diagnoses_icd WHERE %s", cls)
+  df <- DBI::dbGetQuery(con, q)
+  names(df)[2] <- paste0("polytrauma_", region_name)
+  df
+}
+region_chest    <- region_flags(polytrauma_chest_icd9_strict,    polytrauma_chest_icd10_strict,    "chest")
+region_abdomen  <- region_flags(polytrauma_abdomen_icd9_strict,  polytrauma_abdomen_icd10_strict,  "abdomen")
+region_pelvis   <- region_flags(polytrauma_pelvis_icd9_strict,   polytrauma_pelvis_icd10_strict,   "pelvis")
+region_spine    <- region_flags(polytrauma_spine_icd9_strict,    polytrauma_spine_icd10_strict,    "spine")
+region_extremity<- region_flags(polytrauma_extremity_icd9_strict,polytrauma_extremity_icd10_strict,"extremity")
+
+base$polytrauma_strict  <- base$hadm_id %in% poly_strict_hadms
+base$polytrauma_liberal <- base$hadm_id %in% poly_liberal_hadms
+base$gate_g6_polytrauma_strict  <- !base$polytrauma_strict
+base$gate_g6_polytrauma_liberal <- !base$polytrauma_liberal
+
+# Add region flags
+base <- base |>
+  dplyr::left_join(region_chest,    by = "hadm_id") |>
+  dplyr::left_join(region_abdomen,  by = "hadm_id") |>
+  dplyr::left_join(region_pelvis,   by = "hadm_id") |>
+  dplyr::left_join(region_spine,    by = "hadm_id") |>
+  dplyr::left_join(region_extremity,by = "hadm_id")
+for (col in c("polytrauma_chest", "polytrauma_abdomen", "polytrauma_pelvis",
+              "polytrauma_spine", "polytrauma_extremity")) {
+  base[[col]] <- tidyr::replace_na(base[[col]], FALSE)
+}
+cat("Polytrauma strict-positive hadms in candidate set:",
+    sum(base$polytrauma_strict),  "\n")
+cat("Polytrauma liberal-positive hadms in candidate set:",
+    sum(base$polytrauma_liberal), "\n")
+```
+
+# 4. Mechanism (Blunt vs Penetrating) — for cohort_ids
+
+Pre-pass for the `mechanism` covariate that Stage 4 finalizes. A stay is
+classified as Penetrating if any of the following holds: (a) an external-
+cause E-code from `mechanism_penetrating_ecodes_*`, (b) an ICD-9 open
+intracranial wound code (851.1x-854.1x), or (c) ICD-10 `S06.*` (intracranial
+injury) co-occurring with `S01.*` (open wound of the head) in the same
+hadm_id. Everything else defaults to Blunt.
+
+```{r mechanism-pre}
+# E-codes
+ecode_clause <- icd_versioned_clause(
+  icd9_prefixes  = mechanism_penetrating_ecodes_icd9,
+  icd10_prefixes = mechanism_penetrating_ecodes_icd10
+)
+ecode_hadms <- DBI::dbGetQuery(con, sprintf(
+  "SELECT DISTINCT hadm_id FROM hosp_diagnoses_icd WHERE %s", ecode_clause
+))$hadm_id
+
+# Open intracranial ICD-9
+open_icd9_clause <- icd_like_clause("icd_code", mechanism_penetrating_open_icd9)
+open_icd9_hadms <- DBI::dbGetQuery(con, sprintf(
+  "SELECT DISTINCT hadm_id FROM hosp_diagnoses_icd WHERE icd_version = 9 AND %s",
+  open_icd9_clause
+))$hadm_id
+
+# Open intracranial ICD-10: S06.* AND S01.* co-occurrence in same hadm
+co_S06_S01_hadms <- DBI::dbGetQuery(con, "
+  SELECT DISTINCT s06.hadm_id
+  FROM hosp_diagnoses_icd s06
+  INNER JOIN hosp_diagnoses_icd s01 ON s06.hadm_id = s01.hadm_id
+  WHERE s06.icd_version = 10 AND s06.icd_code LIKE 'S06%'
+    AND s01.icd_version = 10 AND s01.icd_code LIKE 'S01%'
+")$hadm_id
+
+penetrating_hadms <- union(union(ecode_hadms, open_icd9_hadms), co_S06_S01_hadms)
+base$mechanism_pre <- ifelse(base$hadm_id %in% penetrating_hadms, "Penetrating", "Blunt")
+cat("Penetrating hadms in candidate set:", sum(base$mechanism_pre == "Penetrating"), "\n")
+```
+
+# 5. G7 — First TBI ICU stay per subject (Fix 4 order)
+
+For each `subject_id`, pick the earliest ICU stay (`MIN(intime)`) that
+passes G1-G6. We use the LIBERAL G6 track here so the extended cohort can
+include a patient whose first qualifying stay is liberal-only (3-6 rib
+fractures relaxed). Picking first-stay from the strict track would silently
+move such a patient onto a later ICU stay, breaking the
+"first-measurable-TBI-admission" semantics.
+
+```{r g7-first-stay}
+qualifying <- base |>
+  dplyr::filter(
+    gate_g1_adult,
+    gate_g2_ed_route,
+    gate_g3_tbi_icd,
+    gate_g4_icu,
+    gate_g5_icu_type,
+    gate_g6_polytrauma_liberal  # use liberal G6 to build extended cohort (Fix 2)
+  )
+
+first_stays <- qualifying |>
+  dplyr::group_by(subject_id) |>
+  dplyr::slice_min(intime, n = 1, with_ties = FALSE) |>
+  dplyr::ungroup() |>
+  dplyr::select(subject_id, stay_id) |>
+  dplyr::mutate(gate_g7_first_stay = TRUE)
+
+base <- base |>
+  dplyr::left_join(first_stays, by = c("subject_id", "stay_id")) |>
+  dplyr::mutate(gate_g7_first_stay = tidyr::replace_na(gate_g7_first_stay, FALSE))
+
+cat("Distinct first-stay subjects (G7 pass):",
+    sum(base$gate_g7_first_stay), "\n")
+```
+
+# 6. G10 — Initial GCS triplet at intime ±2h (±30 min triplet) — FLAG ONLY
+
+For every G7-passing stay, check whether at least one complete numeric E/V/M
+triplet exists within `intime ± 2h` AND the maximum span across the three
+components is ≤ 30 minutes. The check is exhaustive (all (V, M) pairs
+within ±30 min of each E) so we never miss a valid combination simply
+because the nearest pair happened to span just over 30 min.
+
+This is the analytic-cohort-defining gate G10, but under ordering (b) it is
+applied LAST in Stage 5 (after Head AIS G8 and competing-cause G9). Here we
+only COMPUTE the `gate_g10_initial_gcs` flag and carry it forward; G7-passing
+stays without a complete triplet are retained in the screened cohort so the
+GCS-missing selection analysis has a valid eligible denominator.
+
+```{r g8-initial-gcs}
+g7_stays <- base[base$gate_g7_first_stay, c("stay_id", "intime")]
+stopifnot(nrow(g7_stays) > 0)
+
+# Register G7 stays as a DuckDB view for join
+DBI::dbWriteTable(con, "_g7_stays", g7_stays, overwrite = TRUE, temporary = TRUE)
+
+gcs_2h <- DBI::dbGetQuery(con, "
+  SELECT c.stay_id, c.charttime, c.itemid, c.valuenum
+  FROM icu_chartevents c
+  INNER JOIN _g7_stays g ON c.stay_id = g.stay_id
+  WHERE c.itemid IN (220739, 223900, 223901)
+    AND c.valuenum IS NOT NULL
+    AND c.charttime BETWEEN g.intime - INTERVAL '2 hours'
+                       AND  g.intime + INTERVAL '2 hours'
+")
+cat("Numeric GCS chartevents in intime ±2h:", nrow(gcs_2h), "\n")
+
+# Per-stay triplet existence check.
+#
+# Spec: there exists at least one (E, V, M) triplet whose max-min span is
+# ≤ 30 minutes within the (already pre-filtered) ±2h window.
+#
+# Earlier versions checked only the nearest V and nearest M relative to each
+# E and missed cases where the nearest combination spanned >30 min but a
+# slightly farther V or M would have completed a valid triplet. We now keep
+# every V within ±30 min of E and every M within ±30 min of E and test all
+# pairs. The search is bounded by the ±2h pre-filter, so per-stay candidate
+# counts stay small.
+check_triplet <- function(eyes_t, verb_t, motr_t) {
+  if (length(eyes_t) == 0 || length(verb_t) == 0 || length(motr_t) == 0) return(FALSE)
+  for (te in eyes_t) {
+    vs <- verb_t[abs(as.numeric(verb_t - te, units = "secs")) <= 30 * 60]
+    if (length(vs) == 0) next
+    ms <- motr_t[abs(as.numeric(motr_t - te, units = "secs")) <= 30 * 60]
+    if (length(ms) == 0) next
+    for (nv in vs) {
+      for (nm in ms) {
+        span_min <- as.numeric(max(c(te, nv, nm)) - min(c(te, nv, nm)),
+                               units = "mins")
+        if (span_min <= 30) return(TRUE)
+      }
+    }
+  }
+  FALSE
+}
+
+triplet_flags <- gcs_2h |>
+  dplyr::group_by(stay_id) |>
+  dplyr::summarise(
+    gate_g10_initial_gcs = check_triplet(
+      eyes_t = charttime[itemid == 220739],
+      verb_t = charttime[itemid == 223900],
+      motr_t = charttime[itemid == 223901]
+    ),
+    .groups = "drop"
+  )
+
+base <- base |>
+  dplyr::left_join(triplet_flags, by = "stay_id") |>
+  dplyr::mutate(gate_g10_initial_gcs = tidyr::replace_na(gate_g10_initial_gcs, FALSE))
+
+cat("G10 flag (initial GCS triplet present) among G7 stays:",
+    sum(base$gate_g10_initial_gcs & base$gate_g7_first_stay), "\n")
+```
+
+# 7. Screened cohort membership (G1–G7)
+
+Stage 1 membership stops at G7. The severity gate (G8 Head AIS >= 2),
+competing-cause gate (G9), and the Initial-GCS gate (G10) are applied in
+Stage 5 to derive the eligible cohort (G1–G9) and the primary analytic
+cohort (eligible ∧ G10). `gate_g10_initial_gcs` is carried as a flag only.
+
+```{r cohort-members}
+base <- base |>
+  dplyr::mutate(
+    screened_member_strict = gate_g1_adult & gate_g2_ed_route & gate_g3_tbi_icd &
+                             gate_g4_icu & gate_g5_icu_type &
+                             gate_g6_polytrauma_strict &
+                             gate_g7_first_stay,
+    screened_member_liberal = gate_g1_adult & gate_g2_ed_route & gate_g3_tbi_icd &
+                              gate_g4_icu & gate_g5_icu_type &
+                              gate_g6_polytrauma_liberal &
+                              gate_g7_first_stay
+  )
+
+cat("Screened N (strict, G1–G7):",  sum(base$screened_member_strict),  "\n")
+cat("Screened N (liberal, G1–G7):", sum(base$screened_member_liberal), "\n")
+cat("  liberal-screened with complete Initial GCS (G10 flag):",
+    sum(base$screened_member_liberal & base$gate_g10_initial_gcs), "\n")
+cat("Liberal-only (strict FALSE & liberal TRUE):",
+    sum(!base$screened_member_strict & base$screened_member_liberal), "\n")
+
+stopifnot(sum(base$screened_member_strict) <= sum(base$screened_member_liberal))
+```
+
+# 8. Stratification axis recoding
+
+```{r stratification}
+# Compute age at ICU admission as anchor_age (approximate; MIMIC convention)
+# anchor_age is age at the anchor_year; we treat it as age at index admission.
+base <- base |>
+  dplyr::mutate(
+    age = anchor_age,
+    age_topcoded_91 = (anchor_age == 91),
+    age_group_4cat = as.character(recode_age_group_4cat(age)),
+    age_binary_ge75 = as.character(recode_age_binary_ge75(age)),
+    sex = gender,
+    race_5cat                    = recode_race_5cat(race),
+    race_unknown                 = recode_race_unknown(race_5cat),
+    race_binary_white_vs_other   = recode_race_binary_white_vs_other(race_5cat),
+    language_3cat = recode_language_3cat(language),
+    language_unknown = recode_language_unknown(language),
+    lep_proxy     = recode_lep_proxy(language)
+  )
+```
+
+# 9. Screened cohort table (extended screened = liberal G1–G7) → cohort_ids.parquet
+
+Extended screened cohort = G1-G5 ∧ G6_liberal ∧ G7 (the strict track is a
+subset of the extended one). GCS-missing stays are RETAINED here; the
+`gate_g10_initial_gcs` flag distinguishes them. Head AIS (G8), competing-
+cause (G9), and the GCS gate (G10) are applied in Stage 5.
+
+```{r write-cohort-ids}
+cohort_ids <- base |>
+  dplyr::filter(screened_member_liberal) |>
+  dplyr::select(
+    # Identifiers
+    subject_id, hadm_id, stay_id, intime, outtime, first_careunit,
+    ed_intime, ed_outtime, admittime, dischtime, deathtime,
+    # Basic attrs (raw + recoded)
+    age, age_topcoded_91, age_group_4cat, age_binary_ge75,
+    sex,
+    race, race_5cat, race_unknown, race_binary_white_vs_other,
+    language, language_3cat, language_unknown, lep_proxy,
+    insurance,
+    # Gate flags (G1–G7 screening + the carried G10 Initial-GCS flag)
+    gate_g1_adult, gate_g2_ed_route, gate_g3_tbi_icd, gate_g4_icu,
+    gate_g5_icu_type,
+    gate_g6_polytrauma_strict, gate_g6_polytrauma_liberal,
+    gate_g7_first_stay, gate_g10_initial_gcs,
+    # Polytrauma details
+    polytrauma_strict, polytrauma_liberal,
+    polytrauma_chest, polytrauma_abdomen, polytrauma_pelvis,
+    polytrauma_spine, polytrauma_extremity,
+    # Mechanism prepass
+    mechanism_pre,
+    # Screened membership (G1–G7)
+    screened_member_strict, screened_member_liberal
+  )
+
+arrow::write_parquet(cohort_ids, file.path(out_data_dir, "cohort_ids.parquet"))
+cat("cohort_ids.parquet rows:", nrow(cohort_ids), "\n")
+cat("cols:", ncol(cohort_ids), "\n")
+kable(head(cohort_ids, 5), caption = "cohort_ids.parquet (first 5 rows)")
+```
+
+# 10. Attrition table (gate × cohort_track × stratum)
+
+Track strict / liberal separately. For each gate, count n by stratum_type ∈ {overall, race_5cat, sex, age_group_4cat, language_3cat, lep_proxy}.
+
+```{r attrition}
+# Stage 1 attrition covers the screening gates G0–G7 only. The severity
+# (G8), competing-cause (G9), and Initial-GCS (G10) gates are appended in
+# Stage 5, where Head AIS is available, so that GCS remains the last gate.
+gate_cols_strict <- c(
+  "gate_g1_adult", "gate_g2_ed_route", "gate_g3_tbi_icd", "gate_g4_icu",
+  "gate_g5_icu_type", "gate_g6_polytrauma_strict",
+  "gate_g7_first_stay"
+)
+gate_cols_liberal <- c(
+  "gate_g1_adult", "gate_g2_ed_route", "gate_g3_tbi_icd", "gate_g4_icu",
+  "gate_g5_icu_type", "gate_g6_polytrauma_liberal",
+  "gate_g7_first_stay"
+)
+
+# Helper: count n by stratum at a cumulative gate position
+attrition_for_track <- function(df_full, gate_cols, track_label) {
+  acc <- df_full
+  results <- list()
+  # G0 = before any gate
+  acc_g0 <- df_full
+  # Save G0 baseline counts
+  for (g_idx in seq(0, length(gate_cols))) {
+    if (g_idx == 0) {
+      gate_label <- "G0"
+      sub <- df_full
+    } else {
+      gate_label <- paste0("G", g_idx)
+      acc <- acc[acc[[gate_cols[g_idx]]], , drop = FALSE]
+      sub <- acc
+    }
+    # subject-level dedup for G0-G4; stay-level for G5+
+    by_subject <- if (g_idx <= 4) TRUE else FALSE
+
+    overall_n <- if (by_subject) length(unique(sub$subject_id)) else nrow(sub)
+    rows <- list(
+      data.frame(gate = gate_label, cohort_track = track_label,
+                 stratum_type = "overall", stratum_value = "overall",
+                 n = overall_n, stringsAsFactors = FALSE)
+    )
+
+    for (stype in c("race_5cat", "sex", "age_group_4cat", "language_3cat", "lep_proxy")) {
+      if (by_subject) {
+        s <- sub |> dplyr::distinct(subject_id, .keep_all = TRUE)
+      } else {
+        s <- sub
+      }
+      tbl <- table(s[[stype]], useNA = "ifany")
+      rows[[length(rows) + 1]] <- data.frame(
+        gate = gate_label, cohort_track = track_label,
+        stratum_type = stype,
+        stratum_value = ifelse(is.na(names(tbl)), "NA", names(tbl)),
+        n = as.integer(tbl),
+        stringsAsFactors = FALSE
+      )
+    }
+    results[[g_idx + 1]] <- do.call(rbind, rows)
+  }
+  do.call(rbind, results)
+}
+
+attr_strict  <- attrition_for_track(base, gate_cols_strict,  "strict")
+attr_liberal <- attrition_for_track(base, gate_cols_liberal, "liberal")
+attrition    <- rbind(attr_strict, attr_liberal)
+
+# Compute n_lost_at_gate within each track + stratum_type + stratum_value
+attrition <- attrition |>
+  dplyr::group_by(cohort_track, stratum_type, stratum_value) |>
+  dplyr::arrange(match(gate, paste0("G", 0:7)), .by_group = TRUE) |>
+  dplyr::mutate(n_lost_at_gate = dplyr::lag(n, default = NA_integer_) - n) |>
+  dplyr::ungroup()
+
+arrow::write_parquet(attrition, file.path(out_data_dir, "attrition.parquet"))
+cat("attrition.parquet rows:", nrow(attrition), "\n")
+
+# Display the overall track summary
+attr_summary <- attrition |>
+  dplyr::filter(stratum_type == "overall") |>
+  dplyr::select(gate, cohort_track, n, n_lost_at_gate) |>
+  tidyr::pivot_wider(names_from = cohort_track, values_from = c(n, n_lost_at_gate))
+kable(attr_summary, caption = "Attrition by gate × track (overall)")
+```
+
+# 11. Figure 1 attrition table (overall subject-level flow)
+
+`attrition.parquet` above is the stratum-level extraction diagnostic built from
+the candidate stay table. For the manuscript flow diagram, build a separate
+overall table from the full patient/admission universe so early gates
+(ED-associated admission and ICU stay) have meaningful denominators.
+
+```{r attrition-figure1}
+figure1_adm <- DBI::dbGetQuery(con, "
+  SELECT p.subject_id, p.anchor_age, a.hadm_id,
+         (e.hadm_id IS NOT NULL)::BOOLEAN AS ed_route
+  FROM hosp_patients p
+  LEFT JOIN hosp_admissions a ON a.subject_id = p.subject_id
+  LEFT JOIN (
+    SELECT DISTINCT hadm_id FROM ed_edstays WHERE hadm_id IS NOT NULL
+  ) e ON e.hadm_id = a.hadm_id
+")
+
+figure1_subjects <- figure1_adm |>
+  dplyr::mutate(
+    adult = !is.na(anchor_age) & anchor_age >= 18,
+    ed_route = tidyr::replace_na(ed_route, FALSE),
+    tbi_icd = hadm_id %in% tbi_hadms
+  ) |>
+  dplyr::group_by(subject_id) |>
+  dplyr::summarise(
+    gate_g1_adult = any(adult, na.rm = TRUE),
+    gate_g2_ed_route = any(adult & ed_route, na.rm = TRUE),
+    gate_g3_tbi_icd = any(adult & ed_route & tbi_icd, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+count_subjects <- function(x) length(unique(x))
+count_base_subjects <- function(mask) count_subjects(base$subject_id[mask])
+
+common_g4 <- base$gate_g1_adult & base$gate_g2_ed_route &
+             base$gate_g3_tbi_icd & base$gate_g4_icu
+common_g5 <- common_g4 & base$gate_g5_icu_type
+
+# Figure 1 early flow covers G0–G7 only. Stage 5 appends G8 (Head AIS >= 2),
+# G9 (no non-TBI competing cause), and G10 (complete Initial GCS, the final
+# gate) once Head AIS is available, keeping GCS as the terminal gate.
+make_figure1_track <- function(track_label, poly_gate_col) {
+  g6 <- common_g5 & base[[poly_gate_col]]
+  counts <- c(
+    count_subjects(figure1_subjects$subject_id),
+    sum(figure1_subjects$gate_g1_adult, na.rm = TRUE),
+    sum(figure1_subjects$gate_g2_ed_route, na.rm = TRUE),
+    sum(figure1_subjects$gate_g3_tbi_icd, na.rm = TRUE),
+    count_base_subjects(common_g4),
+    count_base_subjects(common_g5),
+    count_base_subjects(g6),
+    count_base_subjects(g6 & base$gate_g7_first_stay)
+  )
+  data.frame(
+    gate_order = 0:7,
+    gate = paste0("G", 0:7),
+    gate_label = c(
+      "All MIMIC-IV hospital patients",
+      "Adult patients",
+      "ED-associated hospital admission",
+      "TBI ICD diagnosis",
+      "ICU stay",
+      "Eligible ICU type",
+      "No major extracranial trauma by track definition",
+      "First qualifying ICU stay"
+    ),
+    cohort_track = track_label,
+    count_unit = "subjects",
+    n = as.integer(counts),
+    stringsAsFactors = FALSE
+  )
+}
+
+attrition_figure1 <- dplyr::bind_rows(
+  make_figure1_track("strict",  "gate_g6_polytrauma_strict"),
+  make_figure1_track("liberal", "gate_g6_polytrauma_liberal")
+) |>
+  dplyr::group_by(cohort_track) |>
+  dplyr::arrange(gate_order, .by_group = TRUE) |>
+  dplyr::mutate(n_lost_at_gate = dplyr::lag(n, default = NA_integer_) - n) |>
+  dplyr::ungroup()
+
+arrow::write_parquet(attrition_figure1,
+                     file.path(out_data_dir, "attrition_figure1.parquet"))
+cat("attrition_figure1.parquet rows:", nrow(attrition_figure1), "\n")
+kable(attrition_figure1, caption = "Figure 1 subject-level attrition by track")
+```
+
+# 12. Self-check
+
+```{r self-check}
+# n monotone decreasing per track
+chk_monotone <- function(track_name) {
+  s <- attrition |>
+    dplyr::filter(cohort_track == track_name, stratum_type == "overall") |>
+    dplyr::arrange(match(gate, paste0("G", 0:7)))
+  ok <- all(diff(s$n) <= 0)
+  cat(sprintf("  %s track monotone decreasing: %s\n", track_name, ok))
+  ok
+}
+m_strict  <- chk_monotone("strict")
+m_liberal <- chk_monotone("liberal")
+stopifnot(m_strict, m_liberal)
+
+chk_figure1_monotone <- function(track_name) {
+  s <- attrition_figure1 |>
+    dplyr::filter(cohort_track == track_name) |>
+    dplyr::arrange(gate_order)
+  ok <- all(diff(s$n) <= 0)
+  cat(sprintf("  Figure 1 %s track monotone decreasing: %s\n", track_name, ok))
+  ok
+}
+stopifnot(chk_figure1_monotone("strict"), chk_figure1_monotone("liberal"))
+
+# strict screened ≤ liberal screened
+stopifnot(sum(cohort_ids$screened_member_strict) <= sum(cohort_ids$screened_member_liberal))
+
+# screened_member_liberal == TRUE for all rows in cohort_ids
+stopifnot(all(cohort_ids$screened_member_liberal))
+
+# Required columns present
+required_cols <- c(
+  "subject_id","hadm_id","stay_id","intime","outtime","first_careunit",
+  "age","age_group_4cat","age_binary_ge75","age_topcoded_91",
+  "sex","race","race_5cat","race_unknown","race_binary_white_vs_other",
+  "language","language_3cat","language_unknown","lep_proxy",
+  "gate_g1_adult","gate_g2_ed_route","gate_g3_tbi_icd","gate_g4_icu",
+  "gate_g5_icu_type",
+  "gate_g6_polytrauma_strict","gate_g6_polytrauma_liberal",
+  "gate_g7_first_stay","gate_g10_initial_gcs",
+  "polytrauma_strict","polytrauma_liberal",
+  "polytrauma_chest","polytrauma_abdomen","polytrauma_pelvis",
+  "polytrauma_spine","polytrauma_extremity",
+  "mechanism_pre",
+  "screened_member_strict","screened_member_liberal"
+)
+missing_cols <- setdiff(required_cols, names(cohort_ids))
+if (length(missing_cols) > 0) stop("Missing columns: ", paste(missing_cols, collapse=", "))
+
+cat("Stage 1 self-check: PASS\n")
+```
+
+```{r summary}
+summary_df <- data.frame(
+  metric = c(
+    "Base candidate stays (G1+G2+G4)",
+    "Candidate stays after G5 (ICU whitelist)",
+    "Candidate stays after G3 (TBI ICD)",
+    "Polytrauma strict-positive hadms",
+    "Polytrauma liberal-positive hadms",
+    "Penetrating hadms (mechanism_pre)",
+    "Screened N (strict, G1–G7)",
+    "Screened N (liberal, G1–G7 extended)",
+    "Liberal-only (strict=FALSE, liberal=TRUE)"
+  ),
+  value = c(
+    nrow(base),
+    sum(base$gate_g5_icu_type),
+    sum(base$gate_g3_tbi_icd),
+    sum(base$polytrauma_strict),
+    sum(base$polytrauma_liberal),
+    sum(base$mechanism_pre == "Penetrating"),
+    sum(base$screened_member_strict),
+    sum(base$screened_member_liberal),
+    sum(!base$screened_member_strict & base$screened_member_liberal)
+  ),
+  stringsAsFactors = FALSE
+)
+kable(summary_df, caption = "Stage 1 cohort summary")
+```
+
+```{r cleanup}
+DBI::dbExecute(con, "DROP TABLE IF EXISTS _g7_stays")
+DBI::dbDisconnect(con, shutdown = TRUE)
+```

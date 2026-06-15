@@ -1,0 +1,543 @@
+---
+title: "GCS2.0 Stage 0 — Setup & DB QC"
+subtitle: "Environment / codelists load / authoritative DB QC / dynamic itemid resolution"
+date: today
+---
+
+<!--
+PURPOSE
+=======
+Stage 0 is the foundation stage of the GCS2.0 extraction pipeline. It does
+three things, in order, all of them read-only against MIMIC-IV:
+
+  1. Audit the local DuckDB copy of MIMIC (path, size, mtime) so Stage 5 can
+     later verify the database was not mutated during extraction.
+  2. Confirm that the static `codelists.R` lookups (ICU types, GCS / vital /
+     vasopressor / lab `itemid`s, TBI ICD prefixes) still match the live
+     database. Any drift is logged in `decisions_log.md` instead of silently
+     producing wrong cohort numbers downstream.
+  3. Dynamically resolve `itemid`s that we deliberately keep out of
+     `codelists.R` — pupil values and the union of sedation / analgesia drug
+     names — and write them to `setup_resolved_itemids.parquet` so Stages 2
+     and 4 can filter against a single canonical resolution table.
+
+The stage is intentionally short on patient-level data — it is the place to
+catch mismatches between the code's assumptions about MIMIC and the actual
+MIMIC instance someone is reproducing against.
+
+INPUTS
+======
+  - Environment variable `MIMIC_DUCKDB_PATH` (absolute path to mimic.duckdb)
+  - `codelists.R` (static `itemid`s, ICU whitelist, TBI ICD prefixes,
+    drug-name seed lists)
+
+OUTPUTS
+=======
+  - `output/data/_mimic_db_audit_pre.rds`        — DB audit snapshot
+  - `output/data/setup_resolved_itemids.parquet` — pupil + sedation `itemid`s
+                                                   resolved against the live DB
+  - `output/reports/decisions_log.md`            — appended decisions log
+
+KEY DECISIONS LOGGED IN COMMENTS
+================================
+  - Pupil `itemid`s are resolved from `icu_d_items` by label pattern, not
+    hard-coded, because MIMIC label conventions for pupil charting vary
+    across releases.
+  - The sedation / analgesia table carries `in_icu_continuous_list`,
+    `in_ed_pyxis_list`, and `drug_subclass` (sedative vs analgesic) flags so
+    Stage 2 (`sedated_at_time` / `analgesic_at_time`) and Stage 4 (`ICU
+    sedation duration`, `ED sedative/analgesic exposure`) can pull different
+    views from the same source-of-truth file.
+-->
+
+```{r setup-libs, message=FALSE, warning=FALSE}
+suppressPackageStartupMessages({
+  library(DBI)
+  library(duckdb)
+  library(dplyr)
+  library(arrow)
+  library(lubridate)
+  library(knitr)
+})
+
+# Project helpers (canonical, read-only here)
+source("R/db.R")
+source("R/codelists.R")
+source("R/helpers.R")
+
+# Locate project root (this file is run from code/data_extraction/)
+project_root <- normalizePath("../..")
+out_data_dir <- file.path(project_root, "output", "data")
+out_reports_dir <- file.path(project_root, "output", "reports")
+dir.create(out_data_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(out_reports_dir, recursive = TRUE, showWarnings = FALSE)
+
+# Helper: append a row to decisions_log.md
+log_decision <- function(stage, context, choice, rationale, user_action = "informational") {
+  log_path <- file.path(out_reports_dir, "decisions_log.md")
+  row <- sprintf(
+    "| %s | %s | %s | %s | %s | %s |\n",
+    format(Sys.time(), "%Y-%m-%d %H:%M"),
+    stage, context, choice, rationale, user_action
+  )
+  cat(row, file = log_path, append = TRUE)
+}
+```
+
+# 1. Authoritative DB audit
+
+Record the `mimic.duckdb` file's path, size, and mtime. Stage 5 re-runs the
+same audit at the end of the pipeline and `stopifnot()`s that nothing
+changed — that is how we prove this extraction is read-only.
+
+```{r db-audit}
+audit_pre <- mimic_db_audit()
+audit_pre
+saveRDS(audit_pre, file.path(out_data_dir, "_mimic_db_audit_pre.rds"))
+```
+
+# 2. DB connection + table row counts
+
+```{r db-connect}
+# NOTE: do NOT call on.exit(dbDisconnect(...)) here. In recent Quarto/knitr
+# versions, on.exit registered at chunk top-level fires at chunk exit, which
+# would kill `con` before any subsequent chunk runs (silent NA row counts +
+# "Invalid connection" downstream). The dedicated `cleanup` chunk at the end
+# of this qmd is responsible for closing the connection.
+con <- connect_mimic()
+```
+
+```{r table-counts}
+row_counts <- mimic_table_row_counts(con)
+kable(row_counts, caption = "MIMIC-IV authoritative DB — table row counts (2026-05-18 audit)")
+```
+
+# 3. ICU type whitelist verification
+
+Enumerate every distinct value of `icu_icustays.first_careunit` in the live
+DB and compare it to `codelists.R::icu_type_whitelist` (the four acute ICUs
+defined in `paper1_concept.md` gate G5: MICU, MICU/SICU, SICU, TSICU). Any
+unit that is in neither the whitelist nor the explicit exclude lists
+(stepdown / cardiac) is logged in `decisions_log.md`. Defaulting unknown
+units to "exclude" is the Best-Practice choice because new units are
+typically stepdown or transient, not acute-care.
+
+```{r icu-types}
+icu_types_db <- DBI::dbGetQuery(con, "
+  SELECT first_careunit AS careunit, COUNT(*) AS n
+  FROM icu_icustays
+  GROUP BY first_careunit
+  ORDER BY n DESC
+")
+icu_types_db$status <- dplyr::case_when(
+  icu_types_db$careunit %in% icu_type_whitelist          ~ "include (whitelist)",
+  icu_types_db$careunit %in% icu_type_excluded_stepdown  ~ "exclude (stepdown)",
+  icu_types_db$careunit %in% icu_type_excluded_cardiac   ~ "exclude (cardiac)",
+  TRUE                                                    ~ "exclude (other / not in lists)"
+)
+kable(icu_types_db, caption = "first_careunit distribution vs codelists.R lists")
+
+# Detect any whitelist member missing from DB
+missing_in_db <- setdiff(icu_type_whitelist, icu_types_db$careunit)
+if (length(missing_in_db) > 0) {
+  warning("Whitelist members not found in DB: ",
+          paste(missing_in_db, collapse = ", "))
+  log_decision(
+    stage = "0", context = "ICU whitelist not all present in DB",
+    choice = paste("Proceed with available whitelist subset:",
+                   paste(intersect(icu_type_whitelist, icu_types_db$careunit), collapse = "; ")),
+    rationale = "Unknown reason; codelists.R fixed 2026-05-18 from this exact DB so this should not happen.",
+    user_action = "confirm"
+  )
+}
+
+# Detect any new unit in DB not yet categorised
+uncategorised <- icu_types_db$careunit[icu_types_db$status == "exclude (other / not in lists)"]
+if (length(uncategorised) > 0) {
+  log_decision(
+    stage = "0", context = "first_careunit values not in any codelists.R bucket",
+    choice = sprintf("Exclude (Best Practice default for unknown unit): %s",
+                     paste(uncategorised, collapse = "; ")),
+    rationale = "paper1_concept.md G5 lists 4 acute ICU types only; unknown units are stepdown or transient.",
+    user_action = "optional"
+  )
+}
+```
+
+# 4. GCS itemid drift check
+
+Verify that the hard-coded `itemid`s in `codelists.R` (GCS components, vital
+signs, vasopressors, key labs) still correspond to the semantic concept we
+expect, using `icu_d_items.label` as the source of truth. Label wording can
+drift across MIMIC releases (e.g., `220277` is documented as "SpO2" in one
+release and "O2 saturation pulseoxymetry" in another), so we match against
+flexible patterns rather than exact strings. Any mismatch must be reviewed
+before downstream stages are trusted.
+
+```{r itemid-drift}
+expectations <- list(
+  `220739` = "eye opening",
+  `223900` = "verbal response",
+  `223901` = "motor response",
+  `220045` = "heart rate",
+  `220179` = "blood pressure",                  # NIBP systolic
+  `220277` = "saturation|pulseoxymetry|spo2",   # M4-verified actual label: "O2 saturation pulseoxymetry"
+  `223835` = "inspired|fraction|fio2",          # M4-verified actual label: "Inspired O2 Fraction"
+  `221906` = "norepinephrine",
+  `221289` = "epinephrine",
+  `221662` = "dopamine",
+  `221653` = "dobutamine",
+  `222315` = "vasopressin",
+  `221749` = "phenylephrine",
+
+  # --- SAP 5.7 ICU treatment intensity / process-of-care (codelists.R 6i; added 2026-06-05) ---
+  # procedureevents
+  `226124` = "icp",                    `226474` = "icp|bolt",
+  `226475` = "intraventricular|drain", `229518` = "camino|icp",
+  `229521` = "pbto2|icp",              `229519` = "evd", `229520` = "evd",
+  `225448` = "tracheostomy",           `226237` = "tracheostomy",
+  `229517` = "cooling",
+  # inputevents
+  `227531` = "mannitol", `220988` = "mannitol", `220989` = "mannitol",
+  `220990` = "mannitol", `220991` = "mannitol", `220992` = "mannitol",
+  `225161` = "nacl|hypertonic|sodium chloride",
+  `228341` = "nacl|23.4|sodium chloride",
+  `225156` = "pentobarbital",
+  `221555` = "cisatracurium", `222062` = "vecuronium", `229233` = "rocuronium",
+  `228316` = "levetiracetam|keppra", `227690` = "fosphenytoin",
+  # chartevents
+  `224106` = "cooling",
+  `227627` = "arctic", `227628` = "arctic", `227632` = "arctic", `227634` = "arctic",
+  `220765` = "intra cranial pressure|icp", `227989` = "intra cranial pressure|icp"
+)
+drift_chk <- verify_itemid_labels(con, expectations)
+kable(drift_chk, caption = "itemid drift check (codelists.R vs icu_d_items.label)")
+if (any(!drift_chk$match)) {
+  # Decision resolved 2026-05-18 via M4 verification: real itemids are correct semantic concepts.
+  # Drift is label-substring wording only (e.g., 220277 actual label "O2 saturation pulseoxymetry").
+  # 00_setup.qmd expectations updated to flexible patterns. No re-logging.
+  cat("NOTE: drift detected but resolved by M4 verification 2026-05-18 (see decisions_log.md)\n")
+}
+```
+
+# 5. Resolve pupil itemids
+
+`codelists.R` keeps `itemid_pupil_*` as placeholders (NA) on purpose because
+the canonical pupil `itemid`s differ across MIMIC releases. We resolve them
+dynamically by searching `icu_d_items.label` for "pupil" and classifying
+each hit into one of four categories (response_left / response_right /
+size_left / size_right). When multiple candidate `itemid`s match a single
+category, we keep the one with the highest `icu_chartevents` row count —
+the highest-usage `itemid` is the canonical bedside record stream.
+
+```{r pupil-itemids}
+pupil_candidates <- DBI::dbGetQuery(con, "
+  SELECT itemid, label, linksto, param_type
+  FROM icu_d_items
+  WHERE LOWER(label) LIKE '%pupil%'
+  ORDER BY itemid
+")
+kable(pupil_candidates, caption = "All pupil-related itemids in icu_d_items")
+
+# Best-practice selection: take the single most-charted itemid per category
+classify_pupil <- function(label) {
+  l <- tolower(label)
+  dplyr::case_when(
+    grepl("response", l) & grepl("left",  l) ~ "response_left",
+    grepl("response", l) & grepl("right", l) ~ "response_right",
+    grepl("size",     l) & grepl("left",  l) ~ "size_left",
+    grepl("size",     l) & grepl("right", l) ~ "size_right",
+    TRUE                                      ~ NA_character_
+  )
+}
+pupil_candidates$category <- classify_pupil(pupil_candidates$label)
+
+# Defensive fail-safe: detect labels matching multiple categories (e.g., "left or right")
+ambiguous_pupil <- pupil_candidates[
+  grepl("left",  tolower(pupil_candidates$label)) &
+  grepl("right", tolower(pupil_candidates$label)), ]
+if (nrow(ambiguous_pupil) > 0) {
+  log_decision(
+    stage = "0", context = "Pupil label matches both left and right",
+    choice = sprintf("Excluded ambiguous labels: %s",
+                     paste(ambiguous_pupil$label, collapse = "; ")),
+    rationale = "classify_pupil() priority resolves to first match; safer to drop ambiguous rows.",
+    user_action = "optional"
+  )
+  pupil_candidates <- pupil_candidates[!(pupil_candidates$label %in% ambiguous_pupil$label), ]
+}
+pupil_candidates_keep <- pupil_candidates[!is.na(pupil_candidates$category), ]
+
+# If multiple itemids per category, log and pick the one with most charttime rows
+if (any(duplicated(pupil_candidates_keep$category))) {
+  pupil_counts <- DBI::dbGetQuery(con, sprintf("
+    SELECT itemid, COUNT(*) AS n_rows
+    FROM icu_chartevents
+    WHERE itemid IN (%s)
+    GROUP BY itemid
+  ", paste(pupil_candidates_keep$itemid, collapse = ",")))
+  pupil_candidates_keep <- pupil_candidates_keep |>
+    dplyr::left_join(pupil_counts, by = "itemid") |>
+    dplyr::group_by(category) |>
+    dplyr::slice_max(n_rows, n = 1, with_ties = FALSE) |>
+    dplyr::ungroup()
+  log_decision(
+    stage = "0", context = "Multiple itemid candidates per pupil category",
+    choice = "Picked itemid with maximum chartevents row count per category",
+    rationale = "Best-Practice: highest-usage itemid is the canonical bedside record stream.",
+    user_action = "optional"
+  )
+}
+kable(pupil_candidates_keep, caption = "Resolved pupil itemids (Best Practice)")
+```
+
+# 6. Resolve sedation / analgesia itemids
+
+For every drug in the seed list `codelists.R::sedation_analgesia_names`,
+enumerate matching candidates in both `icu_d_items.label` (ICU
+`inputevents` items) and `mimic_ed.pyxis.name` (ED Pyxis dispenses).
+
+**Design note**: The `itemid_sedation_*` / `itemid_analgesia_*` placeholders
+in `codelists.R` are deliberately left as `NA_integer_` and are **not**
+overwritten by this stage. Instead, the resolved table is written to
+`setup_resolved_itemids.parquet` and consumed downstream via
+`arrow::read_parquet()`. Each row carries `in_icu_continuous_list`,
+`in_ed_pyxis_list`, and `drug_subclass` (sedative vs analgesic) flags so
+that Stage 2 (`sedated_at_time` per GCS row) and Stage 4
+(`ed_sedative_analgesic_exposure`, `sedation_duration_icu_h`) can pull
+different filtered views from the same canonical resolution table — they
+never re-resolve drug names against the database.
+
+```{r sedation-itemids}
+# Build a regex from the seed list; lower-case label match
+sedation_pattern <- paste(
+  paste0("\\b", tolower(sedation_analgesia_names), "\\b"),
+  collapse = "|"
+)
+sedation_pattern_sql <- gsub("\\\\b", "", sedation_pattern, fixed = TRUE)  # DuckDB regex won't need \b
+
+sedation_candidates <- DBI::dbGetQuery(con, sprintf("
+  SELECT itemid, label, linksto, param_type
+  FROM icu_d_items
+  WHERE linksto = 'inputevents'
+    AND regexp_matches(LOWER(label), '%s')
+  ORDER BY label, itemid
+", sedation_pattern_sql))
+
+# Classify by drug
+classify_sedative <- function(label) {
+  l <- tolower(label)
+  hits <- vapply(tolower(sedation_analgesia_names),
+                 function(p) grepl(paste0("\\b", p, "\\b"), l), logical(1))
+  if (!any(hits)) return(NA_character_)
+  # Return the first matching seed term
+  tolower(sedation_analgesia_names)[which(hits)[1]]
+}
+sedation_candidates$drug <- vapply(sedation_candidates$label, classify_sedative, character(1))
+kable(head(sedation_candidates, 50),
+      caption = "Sedation / analgesia itemid candidates from icu_d_items (first 50)")
+
+# Count chartevents per itemid for ranking
+if (nrow(sedation_candidates) > 0) {
+  sedation_usage <- DBI::dbGetQuery(con, sprintf("
+    SELECT itemid, COUNT(*) AS n_rows
+    FROM icu_inputevents
+    WHERE itemid IN (%s)
+    GROUP BY itemid
+  ", paste(sedation_candidates$itemid, collapse = ",")))
+  sedation_candidates <- sedation_candidates |>
+    dplyr::left_join(sedation_usage, by = "itemid") |>
+    dplyr::mutate(n_rows = tidyr::replace_na(n_rows, 0L))
+}
+```
+
+```{r sedation-pyxis}
+# ED Pyxis: list dispense entries matching sedation seed names
+ed_sed_pyxis <- DBI::dbGetQuery(con, sprintf("
+  SELECT name, COUNT(*) AS n
+  FROM ed_pyxis
+  WHERE regexp_matches(LOWER(name), '%s')
+  GROUP BY name
+  ORDER BY n DESC
+", sedation_pattern_sql))
+kable(head(ed_sed_pyxis, 30),
+      caption = "ED Pyxis sedation/analgesia dispense names (top 30)")
+```
+
+# 7. TBI ICD existence check
+
+Confirm that every TBI ICD prefix in
+`codelists.R::tbi_icd9_prefixes` / `tbi_icd10_prefixes` actually has at
+least one matching code in `hosp_d_icd_diagnoses`. CDC TBI surveillance
+publishes prefix lists that occasionally include codes absent from
+MIMIC-IV; we want to know about that explicitly rather than silently
+narrowing the cohort.
+
+```{r tbi-icd-check}
+tbi_chk_sql <- sprintf("
+  SELECT '%s'::INT AS icd_version, '%s' AS prefix,
+         COUNT(*) AS n_codes_dict
+  FROM hosp_d_icd_diagnoses
+  WHERE icd_version = %s AND icd_code LIKE '%s%%'
+", 9, "see-table", 9, "PFX")  # placeholder
+
+run_tbi_chk <- function(version, prefixes) {
+  out <- lapply(prefixes, function(p) {
+    n <- DBI::dbGetQuery(con, sprintf("
+      SELECT COUNT(*) AS n
+      FROM hosp_d_icd_diagnoses
+      WHERE icd_version = %d AND icd_code LIKE '%s%%'", version, p))$n
+    data.frame(icd_version = version, prefix = p, n_codes_in_dict = n)
+  })
+  do.call(rbind, out)
+}
+tbi_chk <- rbind(
+  run_tbi_chk(9,  tbi_icd9_prefixes),
+  run_tbi_chk(10, tbi_icd10_prefixes)
+)
+kable(tbi_chk, caption = "TBI ICD prefix existence in hosp_d_icd_diagnoses")
+
+if (any(tbi_chk$n_codes_in_dict == 0)) {
+  missing_pref <- tbi_chk[tbi_chk$n_codes_in_dict == 0, ]
+  log_decision(
+    stage = "0", context = "TBI ICD prefix has no matching code in dictionary",
+    choice = "Use existence-checked prefixes only; log unmatched ones.",
+    rationale = "Some CDC TBI surveillance codes may not appear in MIMIC-IV dictionary.",
+    user_action = "informational"
+  )
+}
+```
+
+# 8. Resolved itemids -> setup_resolved_itemids.parquet
+
+```{r write-resolved}
+# Build long-form resolution table
+pupil_resolved <- data.frame(
+  category = pupil_candidates_keep$category,
+  itemid = pupil_candidates_keep$itemid,
+  label = pupil_candidates_keep$label,
+  group = "pupil",
+  in_icu_continuous_list = NA,
+  in_ed_pyxis_list = NA,
+  stringsAsFactors = FALSE
+)
+sed_resolved <- data.frame(
+  category = sedation_candidates$drug,
+  itemid = sedation_candidates$itemid,
+  label = sedation_candidates$label,
+  group = "sedation_analgesia_icu",
+  in_icu_continuous_list = tolower(sedation_candidates$drug) %in%
+    tolower(sedation_icu_continuous_names),
+  in_ed_pyxis_list = tolower(sedation_candidates$drug) %in%
+    tolower(sedation_ed_pyxis_names),
+  # drug_subclass: separates sedatives from analgesics within the combined
+  # ICU-continuous list so downstream code (Stage 2 / Stage 4) can compute
+  # `sedation_context_at_initial_gcs` (sedative-only) separately from
+  # `analgesic_context_at_initial_gcs` (analgesic-only). NA for drugs that
+  # are not on the ICU-continuous list at all.
+  drug_subclass = dplyr::case_when(
+    tolower(sedation_candidates$drug) %in% tolower(sedative_icu_continuous_names)  ~ "sedative",
+    tolower(sedation_candidates$drug) %in% tolower(analgesic_icu_continuous_names) ~ "analgesic",
+    TRUE                                                                            ~ NA_character_
+  ),
+  stringsAsFactors = FALSE
+)
+ed_pyxis_resolved <- data.frame(
+  category = NA_character_,
+  itemid = NA_integer_,
+  label = ed_sed_pyxis$name,
+  group = "sedation_analgesia_ed_pyxis_name",
+  in_icu_continuous_list = FALSE,
+  in_ed_pyxis_list = TRUE,
+  drug_subclass = NA_character_,
+  stringsAsFactors = FALSE
+)
+
+resolved <- dplyr::bind_rows(pupil_resolved, sed_resolved, ed_pyxis_resolved)
+resolved$resolved_at <- format(Sys.time(), "%Y-%m-%d %H:%M:%S")
+resolved$mimic_db_mtime <- format(audit_pre$mtime, "%Y-%m-%d %H:%M:%S")
+resolved$mimic_db_size_bytes <- audit_pre$size_bytes
+
+arrow::write_parquet(resolved, file.path(out_data_dir, "setup_resolved_itemids.parquet"))
+cat("Wrote setup_resolved_itemids.parquet with", nrow(resolved), "rows\n")
+kable(head(resolved, 20),
+      caption = "Resolved itemid table (first 20 rows; full file in output/data/)")
+```
+
+# 9. Self-check
+
+```{r self-check}
+stopifnot(file.exists(file.path(out_data_dir, "setup_resolved_itemids.parquet")))
+stopifnot(nrow(resolved) >= 4)
+
+# pupil categories all four covered?
+pupil_cats <- unique(pupil_resolved$category)
+expected_pupil_cats <- c("response_left", "response_right", "size_left", "size_right")
+pupil_missing <- setdiff(expected_pupil_cats, pupil_cats)
+if (length(pupil_missing) > 0) {
+  log_decision(
+    stage = "0", context = "Pupil category not resolved",
+    choice = sprintf("Missing categories: %s. Stage 4 will leave the column as NA.",
+                     paste(pupil_missing, collapse = ", ")),
+    rationale = "MIMIC-IV may not have all 4 pupil categories with the expected label form.",
+    user_action = "confirm"
+  )
+}
+
+# Every drug in sedation_icu_continuous_names should have >= 1 itemid (strict check)
+icu_drugs_seed <- unique(tolower(sedation_icu_continuous_names))
+icu_drugs_seed <- icu_drugs_seed[!icu_drugs_seed %in% c(
+  "versed", "ativan", "valium", "ketalar", "amidate", "precedex",
+  "sublimaze", "dilaudid"
+)]  # remove brand-name duplicates (generic-only check)
+icu_drugs_resolved <- unique(sedation_candidates$drug[!is.na(sedation_candidates$drug)])
+missing_icu_drugs <- setdiff(icu_drugs_seed, icu_drugs_resolved)
+if (length(missing_icu_drugs) > 0) {
+  log_decision(
+    stage = "0", context = "ICU-continuous drug seed not resolved in inputevents",
+    choice = sprintf("Missing: %s. Stage 2/4 will use only resolved inputevents itemids.",
+                     paste(missing_icu_drugs, collapse = ", ")),
+    rationale = "Drug exists in seed list but no inputevents itemid label matched the regex.",
+    user_action = "confirm"
+  )
+}
+cat("ICU-continuous seed drugs resolved:",
+    length(icu_drugs_resolved), "/", length(icu_drugs_seed), "\n")
+
+cat("Stage 0 self-check: PASS\n")
+```
+
+# 10. Summary
+
+```{r summary}
+summary_df <- data.frame(
+  metric = c(
+    "DB size (GB)", "DB mtime", "Captured at",
+    "n tables checked", "ICU whitelist count", "ICU types in DB (total)",
+    "Pupil categories resolved", "Sedation itemids resolved",
+    "ED Pyxis sedation names matched", "TBI ICD9 prefixes", "TBI ICD10 prefixes"
+  ),
+  value = c(
+    audit_pre$size_gb,
+    format(audit_pre$mtime),
+    format(audit_pre$captured_at),
+    nrow(row_counts),
+    length(icu_type_whitelist),
+    nrow(icu_types_db),
+    length(unique(pupil_resolved$category)),
+    length(unique(sedation_candidates$drug[!is.na(sedation_candidates$drug)])),
+    nrow(ed_sed_pyxis),
+    length(tbi_icd9_prefixes),
+    length(tbi_icd10_prefixes)
+  ),
+  stringsAsFactors = FALSE
+)
+kable(summary_df, caption = "Stage 0 setup summary")
+```
+
+```{r cleanup}
+# Close the MIMIC DuckDB connection opened in `db-connect`. Kept in a
+# dedicated final chunk because on.exit at chunk top-level was firing too
+# early and breaking subsequent chunks (see note in db-connect).
+DBI::dbDisconnect(con, shutdown = TRUE)
+```

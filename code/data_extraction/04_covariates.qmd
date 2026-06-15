@@ -1,0 +1,1434 @@
+---
+title: "GCS2.0 Stage 4 — Covariates"
+subtitle: "Charlson / SOFA-no-GCS / mechanism / ICDPIC-R / ED hypoxia-hypotension / sedation / intubation timing / anticoag / dementia / seizure / ICU treatment intensity (SAP 5.7)"
+date: today
+---
+
+<!--
+PURPOSE
+=======
+Stage 4 builds every confounder and treatment-context variable that
+Paper 1's analytic models need but that doesn't belong in the cohort or
+GCS exposure stages. The output is `covariates_cohort.parquet`, one row
+per cohort stay, with the following blocks:
+
+  - Comorbidity   : Charlson index (Quan, ICD-9 + ICD-10 combined)
+  - Severity       : SOFA-no-GCS first-24h ICU, per-component missing
+                     flags, MIMIC vendor-aligned (PaO2/FiO2 source order,
+                     bg.sql lookback pattern)
+  - Mechanism      : `mechanism` finalized as Blunt / Penetrating
+  - Injury severity: ICDPIC-R-derived head_ais_max, ISS, NISS,
+                     max_extracranial_ais, per-body-region AIS columns
+  - Presentation   : ED hypoxia / hypotension flags from `ed_vitalsign`
+                     plus first-hour ICU vitals as a backup source, with
+                     `_source` indicating which channel triggered
+  - Sedation       : ICU continuous sedation/analgesia exposure flags,
+                     duration (interval-union to avoid double-counting),
+                     ED Pyxis dispense flag
+  - Intubation     : intubation_time from derived_ventilation (MIMIC
+                     vendor concept), intubation_duration_icu_h,
+                     intubation_timing_category (≤30 min grace window
+                     after intime → "already_intubated_at_icu_admission")
+  - Medications    : home oral / parenteral anticoagulants, antiplatelets,
+                     warfarin / DOAC / aspirin / P2Y12 subclasses
+  - History proxies: ICD-coded dementia history, seizure proxy
+  - ICU treatment : SAP 5.7 treatment-intensity / process-of-care variables
+    intensity      delivered during the index ICU stay — cranial neurosurgery
+                   (+ decompressive craniectomy subtype), ICP monitoring /
+                   neuromonitoring (+ PbtO2 subtype), EVD, tracheostomy,
+                   hyperosmolar therapy (mannitol / hypertonic saline), continuous
+                   neuromuscular blockade, barbiturate infusion, antiseizure med,
+                   active temperature-management device, anticoagulation reversal,
+                   systemic corticosteroid, plus 3 composites
+                   (any_cranial_neurosurgical_intervention /
+                   any_ich_directed_medical_therapy / any_antiseizure_med).
+                   These are DESCRIPTIVE, time-varying process-of-care indicators
+                   ascertained ever/never over the index ICU stay (procedures /
+                   prescriptions by hadm_id; ICU-module events by stay_id). They
+                   are NOT baseline confounders / model covariates — they lie on
+                   the GCS->outcome pathway (mediators) and are used to describe
+                   differential treatment intensity across strata.
+
+VENDOR-ALIGNED CHOICES
+======================
+SOFA-respiratory uses arterial PaO2 (`50821`, specimen `52033 = 'ART.'`)
+with FiO2 from either `50816` (lab) or the most recent charted FiO2
+(`223835`) within 4 hours prior, matching the MIT-LCP `bg.sql`
+implementation. We deliberately do not approximate from SpO2 since the
+vendor concept does not.
+
+INPUTS
+======
+  - `output/data/cohort_ids.parquet`             — cohort + intime/outtime
+  - `output/data/initial_gcs_cohort.parquet`     — for sedation context @ initial GCS
+  - `output/data/setup_resolved_itemids.parquet` — sedation/analgesia itemids
+  - MIMIC-IV: hosp_*, icu_*, ed_* tables (read-only)
+
+OUTPUTS
+=======
+  - `output/data/covariates_cohort.parquet`
+  - `output/reports/decisions_log.md` (appended)
+-->
+
+```{r setup, message=FALSE, warning=FALSE}
+suppressPackageStartupMessages({
+  library(DBI); library(duckdb); library(dplyr); library(tidyr)
+  library(arrow); library(lubridate); library(knitr)
+  library(comorbidity); library(icdpicr)
+})
+source("R/db.R"); source("R/codelists.R"); source("R/helpers.R")
+
+project_root <- normalizePath("../..")
+out_data_dir <- file.path(project_root, "output", "data")
+out_reports_dir <- file.path(project_root, "output", "reports")
+
+log_decision <- function(stage, context, choice, rationale, user_action = "informational") {
+  row <- sprintf("| %s | %s | %s | %s | %s | %s |\n",
+                 format(Sys.time(), "%Y-%m-%d %H:%M"),
+                 stage, context, choice, rationale, user_action)
+  cat(row, file = file.path(out_reports_dir, "decisions_log.md"), append = TRUE)
+}
+
+cohort_ids    <- arrow::read_parquet(file.path(out_data_dir, "cohort_ids.parquet"))
+initial_gcs   <- arrow::read_parquet(file.path(out_data_dir, "initial_gcs_cohort.parquet"))
+setup_itemids <- arrow::read_parquet(file.path(out_data_dir, "setup_resolved_itemids.parquet"))
+
+# (b)-ordering: Stage 1 now emits the SCREENED cohort (G1–G7), retaining
+# GCS-missing stays. Head AIS / ISS / NISS below are therefore computed on
+# the full screened set so that the severity gate (G8) and the GCS-missing
+# selection analysis both have a valid pre-GCS denominator.
+cohort_meta <- cohort_ids |>
+  dplyr::filter(screened_member_liberal) |>
+  dplyr::select(subject_id, hadm_id, stay_id, intime, outtime, ed_intime, ed_outtime,
+                admittime, dischtime, mechanism_pre)
+
+con <- connect_mimic()
+DBI::dbWriteTable(con, "_cohort_stays",
+                  cohort_meta[, c("subject_id", "hadm_id", "stay_id", "intime", "outtime")],
+                  overwrite = TRUE, temporary = TRUE)
+DBI::dbWriteTable(con, "_cohort_hadms", data.frame(hadm_id = cohort_meta$hadm_id),
+                  overwrite = TRUE, temporary = TRUE)
+cat("Cohort hadms:", length(unique(cohort_meta$hadm_id)),
+    "stays:", nrow(cohort_meta), "\n")
+```
+
+# 1. Charlson Comorbidity Index (Quan ICD-9 / ICD-10)
+
+```{r charlson}
+dx <- DBI::dbGetQuery(con, "
+  SELECT d.hadm_id, d.icd_code, d.icd_version
+  FROM hosp_diagnoses_icd d
+  INNER JOIN _cohort_hadms h ON d.hadm_id = h.hadm_id
+")
+
+# comorbidity package wants long-form: id + code; separate ICD-9 / ICD-10
+charlson_9 <- comorbidity::comorbidity(
+  x = dx[dx$icd_version == 9, ],
+  id = "hadm_id", code = "icd_code",
+  map = "charlson_icd9_quan", assign0 = FALSE
+)
+charlson_10 <- comorbidity::comorbidity(
+  x = dx[dx$icd_version == 10, ],
+  id = "hadm_id", code = "icd_code",
+  map = "charlson_icd10_quan", assign0 = FALSE
+)
+charlson_9$charlson_score  <- comorbidity::score(charlson_9,  weights = "charlson", assign0 = FALSE)
+charlson_10$charlson_score <- comorbidity::score(charlson_10, weights = "charlson", assign0 = FALSE)
+charlson_combined <- dplyr::bind_rows(
+  charlson_9 |> dplyr::select(hadm_id, charlson_score),
+  charlson_10 |> dplyr::select(hadm_id, charlson_score)
+) |>
+  dplyr::group_by(hadm_id) |>
+  dplyr::summarise(charlson_index = max(charlson_score, na.rm = TRUE), .groups = "drop")
+
+cat("Charlson computed for hadms:", nrow(charlson_combined), "\n")
+cat("Distribution:\n"); print(summary(charlson_combined$charlson_index))
+```
+
+# 2. SOFA-no-GCS (first 24h ICU; 5 components)
+
+Simplified vendor-aligned approximation. Each component scored on the worst value in first 24h ICU; missing → 0 (with `_missing` flag for S5 sensitivity).
+
+```{r sofa-no-gcs-respiratory}
+# Vendor-aligned approximation:
+#   - arterial PaO2 from labevents itemid 50821 with specimen 'ART.' (52033)
+#   - lab FiO2 itemid 50816 when present
+#   - otherwise the most recent charted FiO2 (223835) within 4h before the gas,
+#     matching the MIT-LCP bg.sql approach
+bg_pf <- DBI::dbGetQuery(con, "
+  WITH bg AS (
+    SELECT le.subject_id, le.hadm_id, le.charttime,
+           MAX(CASE WHEN le.itemid = 50821 THEN le.valuenum END) AS pao2,
+           MAX(CASE WHEN le.itemid = 50816 THEN le.valuenum END) AS fio2_lab,
+           MAX(CASE WHEN le.itemid = 52033 THEN le.value END)    AS specimen
+    FROM hosp_labevents le
+    INNER JOIN _cohort_stays cs
+      ON le.subject_id = cs.subject_id
+     AND (le.hadm_id = cs.hadm_id OR le.hadm_id IS NULL)
+     AND le.charttime BETWEEN cs.intime AND cs.intime + INTERVAL '24 hours'
+    WHERE le.itemid IN (50821, 50816, 52033)
+    GROUP BY le.subject_id, le.hadm_id, le.charttime
+  ),
+  fio2_chart AS (
+    SELECT cs.stay_id, ce.charttime,
+      CASE
+        WHEN ce.valuenum >= 0.20 AND ce.valuenum <= 1.00 THEN ce.valuenum
+        WHEN ce.valuenum > 1 AND ce.valuenum < 20 THEN NULL
+        WHEN ce.valuenum >= 20 AND ce.valuenum <= 100 THEN ce.valuenum / 100.0
+        ELSE NULL
+      END AS fio2_chart
+    FROM _cohort_stays cs
+    INNER JOIN icu_chartevents ce
+      ON ce.stay_id = cs.stay_id
+     AND ce.charttime BETWEEN cs.intime AND cs.intime + INTERVAL '24 hours'
+     AND ce.itemid = 223835
+  ),
+  bg_with_fio2 AS (
+    SELECT cs.stay_id, bg.charttime, bg.pao2, bg.specimen,
+      CASE
+        WHEN bg.fio2_lab >= 0.20 AND bg.fio2_lab <= 1.00 THEN bg.fio2_lab
+        WHEN bg.fio2_lab > 1 AND bg.fio2_lab < 20 THEN NULL
+        WHEN bg.fio2_lab >= 20 AND bg.fio2_lab <= 100 THEN bg.fio2_lab / 100.0
+        ELSE NULL
+      END AS fio2_lab_fraction,
+      fc.fio2_chart,
+      ROW_NUMBER() OVER (
+        PARTITION BY cs.stay_id, bg.charttime
+        ORDER BY fc.charttime DESC NULLS LAST
+      ) AS rn
+    FROM _cohort_stays cs
+    INNER JOIN bg
+      ON bg.subject_id = cs.subject_id
+     AND (bg.hadm_id = cs.hadm_id OR bg.hadm_id IS NULL)
+     AND bg.charttime BETWEEN cs.intime AND cs.intime + INTERVAL '24 hours'
+     AND bg.pao2 IS NOT NULL
+     AND bg.specimen = 'ART.'
+    LEFT JOIN fio2_chart fc
+      ON fc.stay_id = cs.stay_id
+     AND fc.charttime <= bg.charttime
+     AND fc.charttime >= bg.charttime - INTERVAL '4 hours'
+  )
+  SELECT stay_id,
+    MIN(CASE
+      WHEN COALESCE(fio2_lab_fraction, fio2_chart) IS NOT NULL
+       AND COALESCE(fio2_lab_fraction, fio2_chart) > 0
+      THEN pao2 / COALESCE(fio2_lab_fraction, fio2_chart)
+      ELSE NULL END) AS pf_ratio_min,
+    MIN(pao2) AS pao2_min,
+    COUNT(*) AS n_arterial_bg
+  FROM bg_with_fio2
+  WHERE rn = 1
+  GROUP BY stay_id
+")
+
+resp_vent_24h <- DBI::dbGetQuery(con, "
+  SELECT cs.stay_id,
+    BOOL_OR(
+      ce.itemid = 226732 AND ce.value IN ('Endotracheal tube')
+      OR ce.itemid = 223849 AND ce.value IN (
+        '(S) CMV','APRV','APRV/Biphasic+ApnPress','APRV/Biphasic+ApnVol',
+        'APV (cmv)','Ambient','Apnea Ventilation','CMV','CMV/ASSIST',
+        'CMV/ASSIST/AutoFlow','CMV/AutoFlow','CPAP/PPS','CPAP/PSV',
+        'CPAP/PSV+Apn TCPL','CPAP/PSV+ApnPres','CPAP/PSV+ApnVol',
+        'MMV','MMV/AutoFlow','MMV/PSV','MMV/PSV/AutoFlow','P-CMV',
+        'PCV+','PCV+/PSV','PCV+Assist','PRES/AC','PRVC/AC','PRVC/SIMV',
+        'PSV/SBT','SIMV','SIMV/AutoFlow','SIMV/PRES','SIMV/PSV',
+        'SIMV/PSV/AutoFlow','SIMV/VOL','SYNCHRON MASTER','SYNCHRON SLAVE',
+        'VOL/AC'
+      )
+      OR ce.itemid = 229314 AND ce.value IN (
+        'APRV','APV (cmv)','Ambient','(S) CMV','P-CMV','SIMV',
+        'APV (simv)','P-SIMV','VS','ASV'
+      )
+    ) AS invasive_vent_24h
+  FROM _cohort_stays cs
+  LEFT JOIN icu_chartevents ce
+    ON ce.stay_id = cs.stay_id
+   AND ce.charttime BETWEEN cs.intime AND cs.intime + INTERVAL '24 hours'
+   AND ce.itemid IN (226732, 223849, 229314)
+  GROUP BY cs.stay_id
+")
+
+resp_sofa <- cohort_meta |>
+  dplyr::select(stay_id) |>
+  dplyr::left_join(bg_pf, by = "stay_id") |>
+  dplyr::left_join(resp_vent_24h, by = "stay_id") |>
+  dplyr::mutate(
+    invasive_vent_24h = tidyr::replace_na(invasive_vent_24h, FALSE),
+    sofa_resp = dplyr::case_when(
+      is.na(pf_ratio_min)                  ~ 0L,
+      invasive_vent_24h & pf_ratio_min < 100 ~ 4L,
+      invasive_vent_24h & pf_ratio_min < 200 ~ 3L,
+      pf_ratio_min < 300                   ~ 2L,
+      pf_ratio_min < 400                   ~ 1L,
+      TRUE                                 ~ 0L
+    ),
+    sofa_resp_missing = is.na(pf_ratio_min)
+  ) |>
+  dplyr::select(stay_id, sofa_resp, sofa_resp_missing)
+cat("SOFA respiratory: distribution\n"); print(table(resp_sofa$sofa_resp, useNA = "ifany"))
+```
+
+```{r sofa-coag-liver-renal}
+labs_24h <- DBI::dbGetQuery(con, "
+  WITH lab AS (
+    SELECT le.subject_id, le.hadm_id, le.charttime, le.itemid, le.valuenum
+    FROM hosp_labevents le
+    WHERE le.itemid IN (51265, 50885, 50912)
+  )
+  SELECT cs.stay_id,
+    MIN(CASE WHEN lab.itemid = 51265 THEN lab.valuenum END) AS platelet_min,
+    MAX(CASE WHEN lab.itemid = 50885 THEN lab.valuenum END) AS bilirubin_max,
+    MAX(CASE WHEN lab.itemid = 50912 THEN lab.valuenum END) AS creatinine_max
+  FROM _cohort_stays cs
+  LEFT JOIN lab
+    ON lab.subject_id = cs.subject_id
+   AND (lab.hadm_id = cs.hadm_id OR lab.hadm_id IS NULL)
+   AND lab.charttime BETWEEN cs.intime AND cs.intime + INTERVAL '24 hours'
+  GROUP BY cs.stay_id
+")
+
+coag_sofa <- labs_24h |>
+  dplyr::mutate(
+    sofa_coag = dplyr::case_when(
+      is.na(platelet_min) ~ 0L,
+      platelet_min <  20  ~ 4L,
+      platelet_min <  50  ~ 3L,
+      platelet_min < 100  ~ 2L,
+      platelet_min < 150  ~ 1L,
+      TRUE                ~ 0L
+    ),
+    sofa_coag_missing = is.na(platelet_min)
+  ) |>
+  dplyr::select(stay_id, sofa_coag, sofa_coag_missing)
+
+liver_sofa <- labs_24h |>
+  dplyr::mutate(
+    sofa_liver = dplyr::case_when(
+      is.na(bilirubin_max) ~ 0L,
+      bilirubin_max >= 12.0 ~ 4L,
+      bilirubin_max >=  6.0 ~ 3L,
+      bilirubin_max >=  2.0 ~ 2L,
+      bilirubin_max >=  1.2 ~ 1L,
+      TRUE                  ~ 0L
+    ),
+    sofa_liver_missing = is.na(bilirubin_max)
+  ) |>
+  dplyr::select(stay_id, sofa_liver, sofa_liver_missing)
+
+# Renal: Creatinine max OR 24h urine output min
+uo_24h <- DBI::dbGetQuery(con, "
+  SELECT cs.stay_id, SUM(oe.value) AS urine_24h_ml
+  FROM _cohort_stays cs
+  LEFT JOIN icu_outputevents oe
+    ON oe.stay_id = cs.stay_id
+   AND oe.charttime BETWEEN cs.intime AND cs.intime + INTERVAL '24 hours'
+   AND oe.itemid IN (226559, 226560, 226561, 226584, 226563, 226564, 226565, 226567, 226557, 226558)
+  GROUP BY cs.stay_id
+")
+renal_sofa <- labs_24h |>
+  dplyr::full_join(uo_24h, by = "stay_id") |>
+  dplyr::mutate(
+    sofa_renal_by_creat = dplyr::case_when(
+      is.na(creatinine_max) ~ NA_integer_,
+      creatinine_max >= 5.0 ~ 4L,
+      creatinine_max >= 3.5 ~ 3L,
+      creatinine_max >= 2.0 ~ 2L,
+      creatinine_max >= 1.2 ~ 1L,
+      TRUE                  ~ 0L
+    ),
+    sofa_renal_by_uo = dplyr::case_when(
+      is.na(urine_24h_ml)     ~ NA_integer_,
+      urine_24h_ml < 200      ~ 4L,
+      urine_24h_ml < 500      ~ 3L,
+      TRUE                    ~ 0L
+    ),
+    sofa_renal = pmax(sofa_renal_by_creat, sofa_renal_by_uo, na.rm = TRUE),
+    sofa_renal = ifelse(is.infinite(sofa_renal), 0L, as.integer(sofa_renal)),
+    sofa_renal_missing = is.na(creatinine_max) & is.na(urine_24h_ml)
+  ) |>
+  dplyr::select(stay_id, sofa_renal, sofa_renal_missing)
+```
+
+```{r sofa-cardiovascular}
+map_min <- DBI::dbGetQuery(con, "
+  SELECT cs.stay_id,
+    MIN(CASE WHEN ce.itemid IN (220052, 225312, 220181) AND ce.valuenum BETWEEN 10 AND 200
+             THEN ce.valuenum END) AS map_min
+  FROM _cohort_stays cs
+  LEFT JOIN icu_chartevents ce
+    ON ce.stay_id = cs.stay_id
+   AND ce.charttime BETWEEN cs.intime AND cs.intime + INTERVAL '24 hours'
+   AND ce.itemid IN (220052, 225312, 220181)
+  GROUP BY cs.stay_id
+")
+
+vp_active <- DBI::dbGetQuery(con, "
+  SELECT cs.stay_id,
+    BOOL_OR(i.itemid = 221906) AS norepi_active,
+    BOOL_OR(i.itemid = 221289) AS epi_active,
+    BOOL_OR(i.itemid = 221662) AS dopamine_active,
+    BOOL_OR(i.itemid = 221653) AS dobutamine_active,
+    BOOL_OR(i.itemid IN (221906, 221289, 221662, 221653, 222315, 221749)) AS any_vp_active
+  FROM _cohort_stays cs
+  LEFT JOIN icu_inputevents i
+    ON i.stay_id = cs.stay_id
+   AND i.itemid IN (221906, 221289, 221662, 221653, 222315, 221749)
+   AND i.starttime <= cs.intime + INTERVAL '24 hours'
+   AND i.endtime   >= cs.intime
+  GROUP BY cs.stay_id
+")
+
+cv_sofa <- map_min |>
+  dplyr::full_join(vp_active, by = "stay_id") |>
+  dplyr::mutate(
+    sofa_cv = dplyr::case_when(
+      tidyr::replace_na(norepi_active | epi_active, FALSE) ~ 3L,  # SOFA 3-4 (no dose to differentiate; use 3 as conservative)
+      tidyr::replace_na(dopamine_active | dobutamine_active, FALSE) ~ 2L,
+      tidyr::replace_na(any_vp_active, FALSE) ~ 2L,
+      !is.na(map_min) & map_min < 70 ~ 1L,
+      is.na(map_min) ~ 0L,
+      TRUE ~ 0L
+    ),
+    sofa_cv_missing = is.na(map_min) & is.na(any_vp_active)
+  ) |>
+  dplyr::select(stay_id, sofa_cv, sofa_cv_missing)
+```
+
+```{r sofa-combine}
+sofa <- cohort_meta |>
+  dplyr::select(stay_id) |>
+  dplyr::left_join(resp_sofa,  by = "stay_id") |>
+  dplyr::left_join(coag_sofa,  by = "stay_id") |>
+  dplyr::left_join(liver_sofa, by = "stay_id") |>
+  dplyr::left_join(cv_sofa,    by = "stay_id") |>
+  dplyr::left_join(renal_sofa, by = "stay_id") |>
+  dplyr::mutate(
+    dplyr::across(c(sofa_resp, sofa_coag, sofa_liver, sofa_cv, sofa_renal),
+                  ~ tidyr::replace_na(.x, 0L)),
+    dplyr::across(ends_with("_missing"), ~ tidyr::replace_na(.x, TRUE)),
+    sofa_no_gcs = sofa_resp + sofa_coag + sofa_liver + sofa_cv + sofa_renal,
+    sofa_no_gcs_n_missing = sofa_resp_missing + sofa_coag_missing +
+                            sofa_liver_missing + sofa_cv_missing + sofa_renal_missing
+  )
+cat("SOFA-no-GCS distribution:\n"); print(summary(sofa$sofa_no_gcs))
+cat("Missing components per stay (sofa_no_gcs_n_missing):\n")
+print(table(sofa$sofa_no_gcs_n_missing))
+```
+
+# 3. ICDPIC-R severity (descriptive only)
+
+```{r icdpic}
+ed_dx <- DBI::dbGetQuery(con, "
+  SELECT e.hadm_id, ed.icd_code, ed.icd_version
+  FROM ed_diagnosis ed
+  INNER JOIN ed_edstays e ON ed.stay_id = e.stay_id
+  INNER JOIN _cohort_hadms h ON e.hadm_id = h.hadm_id
+  WHERE e.hadm_id IS NOT NULL
+    AND ed.icd_code IS NOT NULL
+    AND ed.icd_version IN (9, 10)
+")
+
+# Severity should align with G3 cohort entry, which accepts TBI ICD evidence
+# from either hospital or ED diagnosis tables. Keep `dx` hospital-only for
+# Charlson, but use hospital + ED ICD codes for ICDPIC-R severity.
+normalize_icd10_initial_for_icdpic <- function(code, version) {
+  code <- toupper(as.character(code))
+  needs_initial_suffix <- version == 10 & grepl("^S", code) &
+    nchar(code) >= 7 & grepl("[DS]$", code)
+  code[needs_initial_suffix] <- sub("[DS]$", "A", code[needs_initial_suffix])
+  code
+}
+
+code_starts_any <- function(code, prefixes) {
+  if (length(prefixes) == 0) return(rep(FALSE, length(code)))
+  Reduce(`|`, lapply(prefixes, function(prefix) startsWith(code, prefix)))
+}
+
+is_icd10_active_treatment <- function(code) {
+  nchar(code) < 7 | substr(code, 7, 7) %in% c("A", "B")
+}
+
+is_tbi_entry_code_vec <- function(code, version) {
+  code <- toupper(as.character(code))
+  (version == 9 & code_starts_any(code, tbi_icd9_prefixes)) |
+    (version == 10 & code_starts_any(code, tbi_icd10_prefixes) &
+       is_icd10_active_treatment(code))
+}
+
+dx_icdpic <- dplyr::bind_rows(dx, ed_dx) |>
+  dplyr::filter(icd_version %in% c(9, 10), !is.na(icd_code), icd_code != "") |>
+  dplyr::mutate(
+    icd_code_raw = toupper(as.character(icd_code)),
+    icd_code = normalize_icd10_initial_for_icdpic(icd_code_raw, icd_version)
+  ) |>
+  dplyr::distinct(hadm_id, icd_code, icd_version, .keep_all = TRUE)
+
+# ICDPIC-R maps several cohort-defining skull/facial fracture codes to its
+# Face region, leaves a small number of valid TBI-entry ICD strings unmapped,
+# and maps some ICD-10 structural intracranial injury codes with no/brief LOC to
+# AIS 1. For the descriptive "head AIS" proxy, a cohort-defining TBI code should
+# not contribute AIS 0. Rather than folding the Face region into the head proxy
+# (review F4: facial fractures are excluded at entry and must not satisfy the G8
+# Head-AIS>=2 gate), we protect genuine head injury with floors: a conservative
+# AIS>=1 floor for TBI-entry codes, and a conservative AIS>=3 floor for
+# structural intracranial hemorrhage/contusion/laceration codes when ICDPIC-R
+# returns a lower value.
+tbi_head_ais_floor <- dx_icdpic |>
+  dplyr::mutate(
+    is_tbi_entry_code = is_tbi_entry_code_vec(icd_code_raw, icd_version),
+    is_structural_intracranial_code =
+      (icd_version == 9  & code_starts_any(icd_code_raw, c("851", "852", "853"))) |
+      (icd_version == 10 & is_icd10_active_treatment(icd_code_raw) &
+         code_starts_any(icd_code_raw, c(
+        "S061", "S062", "S063", "S064", "S065", "S066", "S068"
+      ))),
+    tbi_head_ais_floor = dplyr::case_when(
+      is_structural_intracranial_code ~ 3,
+      is_tbi_entry_code ~ 1,
+      TRUE ~ NA_real_
+    )
+  ) |>
+  dplyr::group_by(hadm_id) |>
+  dplyr::summarise(
+    tbi_head_ais_floor = if (all(is.na(tbi_head_ais_floor))) {
+      NA_real_
+    } else {
+      max(tbi_head_ais_floor, na.rm = TRUE)
+    },
+    .groups = "drop"
+  )
+
+cat("ICDPIC-R input codes: hospital rows =", nrow(dx),
+    "ED rows =", nrow(ed_dx),
+    "deduplicated combined rows =", nrow(dx_icdpic), "\n")
+
+# icdpicr::cat_trauma needs an `icd10` argument. For ICD-10-CM with
+# roc_max_TQIP, the package documentation recommends icd10 = "cm".
+# Encounter suffix normalization above affects scoring only; raw ICD codes
+# remain unchanged in the cohort metadata.
+# Per-hadm processing: separate ICD-9 vs ICD-10 (cat_trauma needs same version per row)
+hadm_versions <- dx_icdpic |>
+  dplyr::group_by(hadm_id) |>
+  dplyr::summarise(has_9 = any(icd_version == 9),
+                   has_10 = any(icd_version == 10),
+                   .groups = "drop")
+
+# Run icdpic on each version subset
+run_icdpic <- function(hadms_subset, version) {
+  d <- dx_icdpic |>
+    dplyr::filter(hadm_id %in% hadms_subset, icd_version == version) |>
+    dplyr::distinct(hadm_id, icd_code, .keep_all = TRUE) |>
+    dplyr::mutate(
+      is_tbi_entry_code = is_tbi_entry_code_vec(icd_code_raw, icd_version)
+    ) |>
+    dplyr::arrange(hadm_id, dplyr::desc(is_tbi_entry_code), icd_code) |>
+    dplyr::group_by(hadm_id) |>
+    dplyr::mutate(idx = dplyr::row_number()) |>
+    dplyr::ungroup() |>
+    dplyr::filter(idx <= 35) |>
+    dplyr::mutate(col = sprintf("dx%d", idx)) |>
+    tidyr::pivot_wider(id_cols = hadm_id, names_from = col,
+                       values_from = icd_code, values_fill = NA)
+  if (nrow(d) == 0) return(NULL)
+  # paper1_concept.md "TQIP-trained mapping primary" → roc_max_TQIP
+  if (version == 10) {
+    icdpicr::cat_trauma(d, dx_pre = "dx", icd10 = "cm",
+                        i10_iss_method = "roc_max_TQIP")
+  } else {
+    icdpicr::cat_trauma(d, dx_pre = "dx", icd10 = "FALSE",
+                        i10_iss_method = "roc_max_TQIP")
+  }
+}
+
+icd9_hadms  <- hadm_versions$hadm_id[hadm_versions$has_9]
+icd10_hadms <- hadm_versions$hadm_id[hadm_versions$has_10]
+ic9  <- if (length(icd9_hadms)  > 0) run_icdpic(icd9_hadms,  9)  else NULL
+ic10 <- if (length(icd10_hadms) > 0) run_icdpic(icd10_hadms, 10) else NULL
+
+# Some admissions carry hospital and ED ICD codes with different versions.
+# Score each version-specific set and retain the maximum proxy severity per
+# admission rather than discarding the ICD-9 side when any ICD-10 code exists.
+icdpic_scored <- dplyr::bind_rows(ic9, ic10) |>
+  dplyr::left_join(tbi_head_ais_floor, by = "hadm_id") |>
+  dplyr::mutate(
+    # Review F4: Face is NOT folded into the head-severity proxy. Facial
+    # fractures are excluded at cohort entry (G3) and the study targets brain
+    # injury, so a facial-only AIS must not let a stay clear the G8 Head-AIS>=2
+    # gate. tbi_head_ais_floor still guarantees TBI-entry codes (>=1) and
+    # structural intracranial injury (>=3) score; Face is retained in
+    # max_extracranial_ais (extracranial burden) below.
+    head_ais_proxy = pmax(mxaisbr_HeadNeck,
+                          tbi_head_ais_floor, na.rm = TRUE),
+    head_ais_proxy = dplyr::if_else(is.infinite(head_ais_proxy),
+                                    NA_real_, head_ais_proxy),
+    iss_proxy = pmax(riss, head_ais_proxy^2, na.rm = TRUE),
+    iss_proxy = dplyr::if_else(is.infinite(iss_proxy), NA_real_, iss_proxy),
+    niss_proxy = pmax(niss, head_ais_proxy^2, na.rm = TRUE),
+    niss_proxy = dplyr::if_else(is.infinite(niss_proxy), NA_real_, niss_proxy)
+  ) |>
+  dplyr::transmute(
+    hadm_id = hadm_id,
+    head_ais_max         = head_ais_proxy,
+    iss                  = iss_proxy,
+    niss                 = niss_proxy,
+    max_extracranial_ais = pmax(mxaisbr_Chest, mxaisbr_Abdomen,
+                                mxaisbr_Extremities, mxaisbr_Face,
+                                mxaisbr_General, na.rm = TRUE),
+    ais_chest     = mxaisbr_Chest,
+    ais_abdomen   = mxaisbr_Abdomen,
+    ais_pelvis    = mxaisbr_Extremities,   # ICDPIC-R aggregates pelvis into Extremities
+    ais_spine     = mxaisbr_HeadNeck,      # ICDPIC-R aggregates spine into HeadNeck
+    ais_extremity = mxaisbr_Extremities
+  )
+
+icdpic_combined <- icdpic_scored |>
+  dplyr::group_by(hadm_id) |>
+  dplyr::summarise(
+    dplyr::across(dplyr::everything(), ~max(.x, na.rm = TRUE)),
+    .groups = "drop"
+  )
+
+icdpic_combined[] <- lapply(icdpic_combined, function(x) {
+  if (is.numeric(x)) {
+    x[is.infinite(x)] <- NA_real_
+  }
+  x
+})
+
+# Replace -inf from pmax(empty)
+icdpic_combined$max_extracranial_ais[
+  is.infinite(icdpic_combined$max_extracranial_ais)] <- NA_real_
+
+# NOTE: ICDPIC-R aggregation decision resolved by Ryohei review (2026-05-18). No re-logging.
+
+cat("ICDPIC-R rows:", nrow(icdpic_combined), "\n")
+cat("Head AIS distribution:\n"); print(table(icdpic_combined$head_ais_max, useNA = "ifany"))
+
+# NOTE: ICDPIC-R body region decision is now resolved via Ryohei review (2026-05-18):
+# pelvis -> mxaisbr_Extremities, spine -> mxaisbr_HeadNeck. Re-logging removed.
+```
+
+# 4. ED-or-first-ICU-hour hypoxia / hypotension (Decision 2026-05-18: backup source)
+
+`ed_vitalsign` is sparse (~3.7 records per stay), so a presentation hypoxia
+or hypotension event can easily be missed by ED data alone. We add the
+first-hour ICU vitals (chartevents within `intime..intime + 1h`) as a backup
+source and combine the two with an OR. Column names keep the `ed_*` prefix
+for cohort-schema backward compatibility, and we expose a `*_source`
+breakdown column (`ed_only` / `icu_first_hour_only` / `both`) so analyses
+can re-check which channel triggered each flag.
+
+```{r ed-or-first-icu-vitals}
+# (i) ED vitalsign (existing logic)
+ed_vitals <- DBI::dbGetQuery(con, "
+  SELECT e.stay_id AS ed_stay_id, e.hadm_id,
+    MIN(v.o2sat) AS spo2_min_ed_only,
+    MIN(v.sbp)   AS sbp_min_ed_only,
+    BOOL_OR(v.o2sat < 90) AS hypoxia_ed,
+    BOOL_OR(v.sbp   < 90) AS hypotension_ed
+  FROM ed_edstays e
+  LEFT JOIN ed_vitalsign v
+    ON v.stay_id = e.stay_id
+   AND v.charttime BETWEEN e.intime AND e.outtime
+  WHERE e.hadm_id IN (SELECT hadm_id FROM _cohort_hadms)
+  GROUP BY e.stay_id, e.hadm_id
+")
+ed_vitals_hadm <- ed_vitals |>
+  dplyr::group_by(hadm_id) |>
+  dplyr::summarise(
+    spo2_min_ed_only = min(spo2_min_ed_only, na.rm = TRUE),
+    sbp_min_ed_only  = min(sbp_min_ed_only,  na.rm = TRUE),
+    hypoxia_ed     = any(hypoxia_ed,     na.rm = TRUE),
+    hypotension_ed = any(hypotension_ed, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  dplyr::mutate(
+    spo2_min_ed_only = ifelse(is.infinite(spo2_min_ed_only), NA_real_, spo2_min_ed_only),
+    sbp_min_ed_only  = ifelse(is.infinite(sbp_min_ed_only),  NA_real_, sbp_min_ed_only)
+  )
+
+# (ii) ICU first hour (intime to intime + 1h) — backup source per User decision
+icu_first_hour <- DBI::dbGetQuery(con, "
+  SELECT cs.stay_id,
+    MIN(CASE WHEN ce.itemid = 220277 AND ce.valuenum BETWEEN 30 AND 100 THEN ce.valuenum END) AS spo2_min_icu1h,
+    MIN(CASE WHEN ce.itemid = 220179 AND ce.valuenum BETWEEN 30 AND 300 THEN ce.valuenum END) AS sbp_ni_min_icu1h,
+    MIN(CASE WHEN ce.itemid IN (220050, 225309) AND ce.valuenum BETWEEN 30 AND 300 THEN ce.valuenum END) AS sbp_inv_min_icu1h
+  FROM _cohort_stays cs
+  LEFT JOIN icu_chartevents ce
+    ON ce.stay_id = cs.stay_id
+   AND ce.charttime BETWEEN cs.intime AND cs.intime + INTERVAL '1 hour'
+   AND ce.itemid IN (220277, 220179, 220050, 225309)
+  GROUP BY cs.stay_id
+") |>
+  dplyr::mutate(
+    sbp_min_icu1h = pmin(sbp_ni_min_icu1h, sbp_inv_min_icu1h, na.rm = TRUE),
+    sbp_min_icu1h = ifelse(is.infinite(sbp_min_icu1h), NA_real_, sbp_min_icu1h),
+    hypoxia_icu1h     = !is.na(spo2_min_icu1h) & spo2_min_icu1h < 90,
+    hypotension_icu1h = !is.na(sbp_min_icu1h)  & sbp_min_icu1h  < 90
+  ) |>
+  dplyr::select(stay_id, spo2_min_icu1h, sbp_min_icu1h, hypoxia_icu1h, hypotension_icu1h)
+
+# (iii) Combine: hadm-level ED + stay-level ICU first hour (join via cohort_meta)
+ed_vitals_hadm <- cohort_meta |>
+  dplyr::select(stay_id, hadm_id) |>
+  dplyr::left_join(ed_vitals_hadm,   by = "hadm_id") |>
+  dplyr::left_join(icu_first_hour,   by = "stay_id") |>
+  dplyr::mutate(
+    # Worst across both sources
+    spo2_min_ed = pmin(spo2_min_ed_only, spo2_min_icu1h, na.rm = TRUE),
+    sbp_min_ed  = pmin(sbp_min_ed_only,  sbp_min_icu1h,  na.rm = TRUE),
+    spo2_min_ed = ifelse(is.infinite(spo2_min_ed), NA_real_, spo2_min_ed),
+    sbp_min_ed  = ifelse(is.infinite(sbp_min_ed),  NA_real_, sbp_min_ed),
+    # Flags: ED OR ICU first hour
+    hypoxia_ed     = tidyr::replace_na(hypoxia_ed,     FALSE),
+    hypotension_ed = tidyr::replace_na(hypotension_ed, FALSE),
+    hypoxia_icu1h     = tidyr::replace_na(hypoxia_icu1h,     FALSE),
+    hypotension_icu1h = tidyr::replace_na(hypotension_icu1h, FALSE),
+    ed_hypoxia_flag     = hypoxia_ed     | hypoxia_icu1h,
+    ed_hypotension_flag = hypotension_ed | hypotension_icu1h,
+    # Source breakdown
+    ed_hypoxia_source = dplyr::case_when(
+      hypoxia_ed & hypoxia_icu1h  ~ "both",
+      hypoxia_ed                   ~ "ed_only",
+      hypoxia_icu1h                ~ "icu_first_hour_only",
+      TRUE                          ~ "none"
+    ),
+    ed_hypotension_source = dplyr::case_when(
+      hypotension_ed & hypotension_icu1h  ~ "both",
+      hypotension_ed                       ~ "ed_only",
+      hypotension_icu1h                    ~ "icu_first_hour_only",
+      TRUE                                  ~ "none"
+    )
+  ) |>
+  dplyr::select(hadm_id, stay_id,
+                spo2_min_ed, sbp_min_ed,
+                ed_hypoxia_flag, ed_hypotension_flag,
+                ed_hypoxia_source, ed_hypotension_source)
+
+cat("ED + first-ICU-hour vitals rows:", nrow(ed_vitals_hadm), "\n")
+cat("ed_hypoxia_flag distribution by source:\n")
+print(table(ed_vitals_hadm$ed_hypoxia_source))
+cat("ed_hypotension_flag distribution by source:\n")
+print(table(ed_vitals_hadm$ed_hypotension_source))
+```
+
+# 5. Sedation / analgesia context flags
+
+```{r sedation-flags}
+# All ICU-continuous itemids (sedatives + analgesics) — used for the 24h
+# "early ICU sedation/analgesia" flag and the cohort-wide duration sum.
+sed_itemids <- setup_itemids$itemid[
+  setup_itemids$group == "sedation_analgesia_icu" &
+  setup_itemids$in_icu_continuous_list == TRUE &
+  !is.na(setup_itemids$itemid)
+]
+
+# Sedation context at Initial GCS: point-in-time flag (NOT a ± window).
+# Upstream (02_gcs_exposure_serial.qmd, step "sedated-at-time") computes
+# *two* infusion-overlap flags at the Initial GCS charttime, split by drug
+# subclass:
+#   initial_gcs_sedated   : TRUE iff a continuous *sedative* infusion
+#                           (propofol / midazolam / dexmedetomidine /
+#                           ketamine) is active at initial_gcs_charttime
+#   initial_gcs_analgesic : TRUE iff a continuous *analgesic* infusion
+#                           (fentanyl / hydromorphone / morphine) is
+#                           active at initial_gcs_charttime
+# We keep them as two separate covariate-table columns because continuous
+# analgesia is routinely used in non-intubated TBI patients (PCA), so
+# pooling them inflates the "sedation" rate beyond the intubation rate
+# and gives a clinically misleading picture of the Initial GCS context.
+sed_at_initial <- initial_gcs |>
+  dplyr::select(stay_id, initial_gcs_charttime,
+                initial_gcs_sedated, initial_gcs_analgesic) |>
+  dplyr::rename(
+    sedation_context_at_initial_gcs  = initial_gcs_sedated,
+    analgesic_context_at_initial_gcs = initial_gcs_analgesic
+  )
+
+if (length(sed_itemids) == 0) {
+  early_sed <- cohort_meta |>
+    dplyr::select(stay_id) |>
+    dplyr::mutate(early_icu_sedation_analgesia_flag = FALSE)
+  sed_duration <- cohort_meta |>
+    dplyr::select(stay_id) |>
+    dplyr::mutate(sedation_duration_icu_h = 0)
+  log_decision(
+    stage = "4", context = "No ICU continuous sedation itemids resolved",
+    choice = "Set early ICU sedation flag to FALSE and duration to 0.",
+    rationale = "setup_resolved_itemids.parquet contained no usable inputevents itemids.",
+    user_action = "confirm"
+  )
+} else {
+  sed_sql <- paste(sed_itemids, collapse = ",")
+
+  # Early ICU sedation (first 24h after ICU admission)
+  early_sed <- DBI::dbGetQuery(con, sprintf("
+    SELECT cs.stay_id,
+      BOOL_OR(TRUE) AS early_icu_sedation_analgesia_flag
+    FROM _cohort_stays cs
+    INNER JOIN icu_inputevents i
+      ON i.stay_id = cs.stay_id
+     AND i.itemid IN (%s)
+     AND i.starttime <= cs.intime + INTERVAL '24 hours'
+     AND i.endtime   >= cs.intime
+     -- Exclude superseded 'Rewritten' entries for consistency with the
+     -- duration union below (review F6); a corrected order still appears as a
+     -- separate non-Rewritten row, so genuine sedation is still detected.
+     AND i.statusdescription IS DISTINCT FROM 'Rewritten'
+    GROUP BY cs.stay_id
+  ", sed_sql))
+
+  # ICU sedation/analgesia duration (hours of ICU time covered by at least one
+  # qualifying continuous infusion).
+  #
+  # The earlier implementation summed per-row durations directly, which
+  # double-counted clock time whenever two infusions (e.g., propofol +
+  # fentanyl, or overlapping dose changes of the same drug) ran in parallel.
+  # An earlier extraction had 74 stays with sedation_duration_icu_h > ICU LOS
+  # as a result. To fix this we merge overlapping intervals first
+  # (gaps-and-islands), then sum the lengths of the merged islands so the
+  # metric is "elapsed wall-clock hours under any sedative/analgesic
+  # infusion" rather than cumulative drug-hours.
+  sed_duration <- DBI::dbGetQuery(con, sprintf("
+    WITH bounded AS (
+      SELECT cs.stay_id,
+             GREATEST(i.starttime, cs.intime) AS s,
+             LEAST(i.endtime,   cs.outtime)   AS e
+      FROM _cohort_stays cs
+      INNER JOIN icu_inputevents i
+        ON i.stay_id   = cs.stay_id
+       AND i.itemid    IN (%s)
+       AND i.starttime <= cs.outtime
+       AND i.endtime   >= cs.intime
+       -- Exclude superseded 'Rewritten' entries (review F6): their start/end
+       -- can extend past the corrected order and inflate the merged duration.
+       -- The current MIMIC-IV v3.1 snapshot carries no 'Rewritten' rows
+       -- (statuses are FinishedRunning / ChangeDose/Rate / Stopped / Paused /
+       -- Bolus / Reported), so this is a forward-compatible guard rather than a
+       -- change to current numbers. IS DISTINCT FROM keeps NULL rows.
+       AND i.statusdescription IS DISTINCT FROM 'Rewritten'
+    ),
+    nonempty AS (
+      SELECT stay_id, s, e FROM bounded WHERE e > s
+    ),
+    sorted AS (
+      SELECT stay_id, s, e,
+        MAX(e) OVER (
+          PARTITION BY stay_id
+          ORDER BY s, e
+          ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+        ) AS prev_max_e
+      FROM nonempty
+    ),
+    flagged AS (
+      SELECT stay_id, s, e,
+        CASE WHEN prev_max_e IS NULL OR s > prev_max_e
+             THEN 1 ELSE 0 END AS new_island
+      FROM sorted
+    ),
+    grouped AS (
+      SELECT stay_id, s, e,
+        SUM(new_island) OVER (
+          PARTITION BY stay_id
+          ORDER BY s, e
+          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS island_id
+      FROM flagged
+    ),
+    islands AS (
+      SELECT stay_id, island_id, MIN(s) AS s, MAX(e) AS e
+      FROM grouped
+      GROUP BY stay_id, island_id
+    )
+    SELECT stay_id,
+           SUM(DATE_DIFF('second', s, e) / 3600.0) AS sedation_duration_icu_h
+    FROM islands
+    GROUP BY stay_id
+  ", sed_sql))
+}
+
+# ED sedation/analgesia exposure (mimic_ed.pyxis)
+ed_pyxis_names_norm <- tolower(sedation_ed_pyxis_names)
+ed_pyxis_regex <- paste(paste0("\\b", ed_pyxis_names_norm, "\\b"), collapse = "|")
+ed_sed_pyxis <- DBI::dbGetQuery(con, sprintf("
+  SELECT e.hadm_id,
+    BOOL_OR(TRUE) AS ed_sedative_analgesic_exposure
+  FROM ed_edstays e
+  INNER JOIN ed_pyxis p ON p.stay_id = e.stay_id
+  WHERE e.hadm_id IN (SELECT hadm_id FROM _cohort_hadms)
+    AND regexp_matches(LOWER(p.name), '%s')
+  GROUP BY e.hadm_id
+", gsub("\\\\b", "", ed_pyxis_regex, fixed = TRUE)))
+cat("ED Pyxis sedation hadms:", nrow(ed_sed_pyxis), "\n")
+```
+
+# 6. Intubation timing (multi-source, primary = derived_ventilation)
+
+```{r intubation-timing}
+# Rebuild derived_ventilation for cohort (same logic as Stage 2; smaller DB)
+# Loosen the ventilator-setting / O2-delivery source window to
+# `intime - 2h .. GREATEST(outtime, intime + 2h)` so derived_ventilation
+# observes pre-intime ED intubation when chartevents lag-stamps the first
+# ventilator setting just before official ICU intime. This brings
+# `intubation_time` (MIN(starttime) of vent episodes) in line with ED-
+# intubated TBI patients whose first ICU-table entry sits in the pre-intime
+# window, so `intubation_timing_category` correctly routes them to
+# `already_intubated_at_icu_admission`. The downstream LEFT JOIN to _vent
+# still enforces ICU overlap (`v.starttime <= cs.outtime AND v.endtime >=
+# cs.intime`), so episodes that never touch the ICU stay are still excluded.
+DBI::dbExecute(con, "
+CREATE TEMP TABLE _vent_set AS
+SELECT ce.subject_id, ce.stay_id, ce.charttime,
+  MAX(CASE WHEN ce.itemid = 223849 THEN ce.value END) AS ventilator_mode,
+  MAX(CASE WHEN ce.itemid = 229314 THEN ce.value END) AS ventilator_mode_hamilton
+FROM icu_chartevents ce
+INNER JOIN _cohort_stays cs ON ce.stay_id = cs.stay_id
+WHERE ce.charttime BETWEEN cs.intime - INTERVAL '2 hours'
+                     AND  GREATEST(cs.outtime, cs.intime + INTERVAL '2 hours')
+  AND ce.value IS NOT NULL
+  AND ce.itemid IN (223849, 229314, 223835, 220339, 224700, 224688, 224689, 224690,
+                    224687, 224685, 224684, 224686, 224696, 223848, 224691)
+GROUP BY ce.subject_id, ce.stay_id, ce.charttime
+")
+DBI::dbExecute(con, "
+CREATE TEMP TABLE _o2 AS
+SELECT ce.subject_id, ce.stay_id, ce.charttime,
+  MAX(ce.value) AS o2_delivery_device_1
+FROM icu_chartevents ce
+INNER JOIN _cohort_stays cs ON ce.stay_id = cs.stay_id
+WHERE ce.charttime BETWEEN cs.intime - INTERVAL '2 hours'
+                     AND  GREATEST(cs.outtime, cs.intime + INTERVAL '2 hours')
+  AND ce.itemid = 226732
+  AND ce.value IS NOT NULL
+GROUP BY ce.subject_id, ce.stay_id, ce.charttime
+")
+DBI::dbExecute(con, "
+CREATE TEMP TABLE _vent AS
+WITH tm AS (
+  SELECT stay_id, charttime FROM _vent_set
+  UNION SELECT stay_id, charttime FROM _o2
+), vs AS (
+  SELECT tm.stay_id, tm.charttime,
+    CASE
+      WHEN o2.o2_delivery_device_1 IN ('Tracheostomy tube','Trach mask ') THEN 'Tracheostomy'
+      WHEN o2.o2_delivery_device_1 = 'Endotracheal tube'
+        OR vs.ventilator_mode IN ('(S) CMV','APRV','APRV/Biphasic+ApnPress','APRV/Biphasic+ApnVol','APV (cmv)','Ambient','Apnea Ventilation','CMV','CMV/ASSIST','CMV/ASSIST/AutoFlow','CMV/AutoFlow','CPAP/PPS','CPAP/PSV','CPAP/PSV+Apn TCPL','CPAP/PSV+ApnPres','CPAP/PSV+ApnVol','MMV','MMV/AutoFlow','MMV/PSV','MMV/PSV/AutoFlow','P-CMV','PCV+','PCV+/PSV','PCV+Assist','PRES/AC','PRVC/AC','PRVC/SIMV','PSV/SBT','SIMV','SIMV/AutoFlow','SIMV/PRES','SIMV/PSV','SIMV/PSV/AutoFlow','SIMV/VOL','SYNCHRON MASTER','SYNCHRON SLAVE','VOL/AC')
+        OR vs.ventilator_mode_hamilton IN ('APRV','APV (cmv)','Ambient','(S) CMV','P-CMV','SIMV','APV (simv)','P-SIMV','VS','ASV')
+      THEN 'InvasiveVent'
+      ELSE NULL
+    END AS ventilation_status
+  FROM tm
+  LEFT JOIN _vent_set vs ON tm.stay_id = vs.stay_id AND tm.charttime = vs.charttime
+  LEFT JOIN _o2 o2 ON tm.stay_id = o2.stay_id AND tm.charttime = o2.charttime
+), vd0 AS (
+  SELECT stay_id, charttime,
+    LAG(charttime, 1) OVER (PARTITION BY stay_id, ventilation_status ORDER BY charttime NULLS FIRST) AS charttime_lag,
+    LEAD(charttime, 1) OVER w AS charttime_lead,
+    ventilation_status,
+    LAG(ventilation_status, 1) OVER w AS ventilation_status_lag
+  FROM vs WHERE ventilation_status IS NOT NULL
+  WINDOW w AS (PARTITION BY stay_id ORDER BY charttime NULLS FIRST)
+), vd1 AS (
+  SELECT stay_id, charttime, charttime_lag, charttime_lead, ventilation_status,
+    CASE
+      WHEN ventilation_status_lag IS NULL THEN 1
+      WHEN DATE_DIFF('microseconds', charttime_lag, charttime)/3600000000.0 >= 14 THEN 1
+      WHEN ventilation_status_lag <> ventilation_status THEN 1
+      ELSE 0
+    END AS new_evt
+  FROM vd0
+), vd2 AS (
+  SELECT stay_id, charttime, charttime_lead, ventilation_status,
+    SUM(new_evt) OVER (PARTITION BY stay_id ORDER BY charttime) AS vent_seq
+  FROM vd1
+)
+SELECT stay_id, MIN(charttime) AS starttime,
+  MAX(CASE WHEN charttime_lead IS NULL
+           OR DATE_DIFF('microseconds', charttime, charttime_lead)/3600000000.0 >= 14
+           THEN charttime ELSE charttime_lead END) AS endtime,
+       MAX(ventilation_status) AS ventilation_status
+FROM vd2 GROUP BY stay_id, vent_seq
+HAVING MIN(charttime) <> MAX(charttime) AND MAX(ventilation_status) = 'InvasiveVent'
+")
+
+intubation <- DBI::dbGetQuery(con, "
+  SELECT cs.stay_id,
+    MIN(v.starttime) AS intubation_time,
+    SUM(CASE
+      WHEN v.starttime IS NULL THEN 0
+      ELSE GREATEST(0,
+        DATE_DIFF('second',
+                  GREATEST(v.starttime, cs.intime),
+                  LEAST(v.endtime, cs.outtime)) / 3600.0
+      )
+    END) AS intubation_duration_icu_h
+  FROM _cohort_stays cs
+  -- Overlap predicate: a vent episode counts only if it actually overlaps the
+  -- ICU stay (`starttime <= outtime AND endtime >= intime`). Without this,
+  -- `MIN(starttime)` could be pulled from an episode whose entire span sits
+  -- outside the ICU window, distorting `intubation_timing_category`.
+  LEFT JOIN _vent v
+    ON v.stay_id   = cs.stay_id
+   AND v.starttime <= cs.outtime
+   AND v.endtime   >= cs.intime
+  GROUP BY cs.stay_id
+")
+
+intubation <- intubation |>
+  dplyr::left_join(cohort_meta |> dplyr::select(stay_id, intime), by = "stay_id") |>
+  dplyr::mutate(
+    # 30-min grace window: ED- or OR-intubated patients sometimes get their
+    # first ventilator charttime recorded a few minutes *after* ICU intime
+    # because of charting lag during the ICU transfer. Strict <= intime
+    # under-counts "Already intubated at ICU admission". A 30-minute grace
+    # is conservative (covers typical transfer-lag) without absorbing real
+    # ICU-initiated intubations, which usually happen >>30 min after intime.
+    intubation_timing_category = dplyr::case_when(
+      is.na(intubation_time)                               ~ "no_invasive_vent_evidence",
+      intubation_time <= intime + lubridate::minutes(30)   ~ "already_intubated_at_icu_admission",
+      TRUE                                                 ~ "new_in_icu"
+    ),
+    intubation_duration_icu_h = tidyr::replace_na(intubation_duration_icu_h, 0)
+  ) |>
+  dplyr::select(-intime)
+
+cat("Intubation timing:\n")
+print(table(intubation$intubation_timing_category, useNA = "ifany"))
+```
+
+# 7. Anticoag / antiplatelet (ed_medrecon primary + hosp_prescriptions fallback)
+
+```{r anticoag}
+home_oral_regex <- paste(paste0("(?i)\\b", tolower(anticoag_home_oral), "\\b"), collapse = "|")
+parenteral_regex <- paste(paste0("(?i)\\b", tolower(anticoag_parenteral), "\\b"), collapse = "|")
+# Refined 2026-05-18: exclude flush/dwell/priming (line maintenance, not anticoag)
+parenteral_exclude_regex <- anticoag_parenteral_exclude_regex
+antiplt_regex   <- paste(paste0("(?i)\\b", tolower(antiplatelet_all), "\\b"), collapse = "|")
+warfarin_regex  <- paste(paste0("(?i)\\b", tolower(anticoag_warfarin), "\\b"), collapse = "|")
+doac_regex      <- paste(paste0("(?i)\\b", tolower(anticoag_doac), "\\b"), collapse = "|")
+asa_regex       <- paste(paste0("(?i)\\b", tolower(antiplatelet_aspirin), "\\b"), collapse = "|")
+p2y12_regex     <- paste(paste0("(?i)\\b", tolower(antiplatelet_p2y12), "\\b"), collapse = "|")
+
+strip_b <- function(re) gsub("\\\\b", "", re, fixed = TRUE)
+
+# Primary: ed_medrecon.name
+# Parenteral: match anticoag_parenteral seed AND NOT match flush/dwell/priming (refined 2026-05-18)
+medrecon <- DBI::dbGetQuery(con, sprintf("
+  SELECT e.hadm_id,
+    BOOL_OR(regexp_matches(LOWER(m.name), '%s')) AS medrecon_home_anticoag,
+    BOOL_OR(regexp_matches(LOWER(m.name), '%s')
+            AND NOT regexp_matches(LOWER(m.name), '%s')) AS medrecon_parenteral_anticoag,
+    BOOL_OR(regexp_matches(LOWER(m.name), '%s')) AS medrecon_antiplt,
+    BOOL_OR(regexp_matches(LOWER(m.name), '%s')) AS medrecon_warfarin,
+    BOOL_OR(regexp_matches(LOWER(m.name), '%s')) AS medrecon_doac,
+    BOOL_OR(regexp_matches(LOWER(m.name), '%s')) AS medrecon_asa,
+    BOOL_OR(regexp_matches(LOWER(m.name), '%s')) AS medrecon_p2y12
+  FROM ed_edstays e
+  LEFT JOIN ed_medrecon m ON m.stay_id = e.stay_id
+  WHERE e.hadm_id IN (SELECT hadm_id FROM _cohort_hadms)
+  GROUP BY e.hadm_id
+",
+strip_b(home_oral_regex), strip_b(parenteral_regex), parenteral_exclude_regex,
+strip_b(antiplt_regex),
+strip_b(warfarin_regex), strip_b(doac_regex), strip_b(asa_regex), strip_b(p2y12_regex)))
+
+# Fallback: hosp_prescriptions.drug within admittime ±24h
+prx <- DBI::dbGetQuery(con, sprintf("
+  SELECT p.hadm_id,
+    BOOL_OR(regexp_matches(LOWER(p.drug), '%s')) AS rx_home_anticoag,
+    BOOL_OR(regexp_matches(LOWER(p.drug), '%s')) AS rx_antiplt,
+    BOOL_OR(regexp_matches(LOWER(p.drug), '%s')) AS rx_warfarin,
+    BOOL_OR(regexp_matches(LOWER(p.drug), '%s')) AS rx_doac,
+    BOOL_OR(regexp_matches(LOWER(p.drug), '%s')) AS rx_asa,
+    BOOL_OR(regexp_matches(LOWER(p.drug), '%s')) AS rx_p2y12
+  FROM hosp_prescriptions p
+  INNER JOIN hosp_admissions a ON a.hadm_id = p.hadm_id
+  WHERE p.hadm_id IN (SELECT hadm_id FROM _cohort_hadms)
+    AND p.starttime BETWEEN a.admittime - INTERVAL '24 hours' AND a.admittime + INTERVAL '24 hours'
+  GROUP BY p.hadm_id
+",
+strip_b(home_oral_regex), strip_b(antiplt_regex),
+strip_b(warfarin_regex), strip_b(doac_regex), strip_b(asa_regex), strip_b(p2y12_regex)))
+
+anticoag_combined <- cohort_meta |>
+  dplyr::select(hadm_id) |>
+  dplyr::distinct() |>
+  dplyr::left_join(medrecon, by = "hadm_id") |>
+  dplyr::left_join(prx, by = "hadm_id") |>
+  dplyr::mutate(
+    anticoagulant_at_admission = dplyr::coalesce(medrecon_home_anticoag, FALSE) |
+                                 dplyr::coalesce(rx_home_anticoag, FALSE),
+    antiplatelet_at_admission  = dplyr::coalesce(medrecon_antiplt, FALSE) |
+                                 dplyr::coalesce(rx_antiplt, FALSE),
+    anticoag_parenteral_at_admission = dplyr::coalesce(medrecon_parenteral_anticoag, FALSE),
+    anticoag_warfarin   = dplyr::coalesce(medrecon_warfarin, FALSE) |
+                          dplyr::coalesce(rx_warfarin, FALSE),
+    anticoag_doac       = dplyr::coalesce(medrecon_doac, FALSE) |
+                          dplyr::coalesce(rx_doac, FALSE),
+    antiplatelet_aspirin = dplyr::coalesce(medrecon_asa, FALSE) |
+                           dplyr::coalesce(rx_asa, FALSE),
+    antiplatelet_p2y12   = dplyr::coalesce(medrecon_p2y12, FALSE) |
+                           dplyr::coalesce(rx_p2y12, FALSE)
+  ) |>
+  dplyr::select(hadm_id, anticoagulant_at_admission, antiplatelet_at_admission,
+                anticoag_parenteral_at_admission,
+                anticoag_warfarin, anticoag_doac,
+                antiplatelet_aspirin, antiplatelet_p2y12)
+
+cat("Anticoag/antiplatelet exposure:\n")
+print(colSums(anticoag_combined[, -1], na.rm = TRUE))
+```
+
+# 8. Dementia + ICD-coded seizure proxy
+
+```{r dementia-seizure}
+dementia_clause <- icd_versioned_clause(
+  icd9_prefixes  = dementia_icd9_prefixes,
+  icd10_prefixes = dementia_icd10_prefixes
+)
+dementia_hadms <- DBI::dbGetQuery(con, sprintf("
+  SELECT DISTINCT hadm_id FROM hosp_diagnoses_icd WHERE %s
+", dementia_clause))$hadm_id
+
+seizure_clause <- icd_versioned_clause(
+  icd9_prefixes  = seizure_icd9_prefixes,
+  icd10_prefixes = seizure_icd10_prefixes
+)
+seizure_hadms <- DBI::dbGetQuery(con, sprintf("
+  SELECT DISTINCT hadm_id FROM hosp_diagnoses_icd WHERE %s
+", seizure_clause))$hadm_id
+```
+
+# 8b. ICU treatment intensity / process-of-care (SAP analysis_plan.qmd 5.7)
+
+<!--
+DESCRIPTIVE, time-varying process-of-care variables ascertained ever/never over
+the index ICU stay. NOT baseline confounders / model covariates — they lie on
+the GCS->outcome pathway (mediators) and are used to describe differential
+treatment intensity across strata at comparable Initial GCS.
+
+Source linkage:
+  - Procedures (hosp_procedures_icd) / CPT (hosp_hcpcsevents) / prescriptions
+    (hosp_prescriptions): no reliable procedure time -> linked by hadm_id, treated
+    as "any during the index hospitalization".
+  - ICU-module events (icu_procedureevents / icu_inputevents / icu_chartevents):
+    timestamped and scoped by stay_id (= the index ICU stay).
+All itemids / ICD-PCS / HCPCS / drug seeds live in R/codelists.R (sections 4c, 5, 6i)
+and were feasibility-confirmed (code/data_extraction/feasibility_tbi_treatments*.py).
+-->
+
+```{r icu-treatment-procedures}
+# --- Procedure-code clauses (ICD-9-PCS exact + ICD-10-PCS prefix) -------------
+cranial_clause <- sprintf(
+  "((icd_version = 9 AND %s) OR (icd_version = 10 AND %s))",
+  icd_in_clause("icd_code", cranial_surgery_pcs9_exact),
+  icd_like_clause("icd_code", cranial_surgery_pcs10_prefixes))
+decompressive_clause <- sprintf(
+  "((icd_version = 9 AND %s) OR (icd_version = 10 AND %s))",
+  icd_in_clause("icd_code", decompressive_craniectomy_pcs9_exact),
+  icd_like_clause("icd_code", decompressive_craniectomy_pcs10_prefixes))
+icp_proc_clause <- sprintf(
+  "((icd_version = 9 AND %s) OR (icd_version = 10 AND %s))",
+  icd_in_clause("icd_code", icp_monitor_pcs9_exact),
+  icd_in_clause("icd_code", icp_monitor_pcs10_exact))
+trach_proc_clause <- sprintf(
+  "((icd_version = 9 AND %s) OR (icd_version = 10 AND %s))",
+  icd_in_clause("icd_code", tracheostomy_pcs9_exact),
+  icd_like_clause("icd_code", tracheostomy_pcs10_prefixes))
+
+proc_flags <- DBI::dbGetQuery(con, sprintf("
+  SELECT p.hadm_id,
+    BOOL_OR(%s) AS proc_cranial_surgery,
+    BOOL_OR(%s) AS proc_decompressive,
+    BOOL_OR(%s) AS proc_icp_monitor,
+    BOOL_OR(icd_version = 9 AND icd_code = '0221') AS proc_evd,
+    BOOL_OR(%s) AS proc_tracheostomy
+  FROM hosp_procedures_icd p
+  INNER JOIN _cohort_hadms h ON p.hadm_id = h.hadm_id
+  GROUP BY p.hadm_id
+", cranial_clause, decompressive_clause, icp_proc_clause, trach_proc_clause))
+
+# CPT/HCPCS cranial surgery (supplementary; sparse capture)
+hcpcs_flags <- DBI::dbGetQuery(con, sprintf("
+  SELECT x.hadm_id, BOOL_OR(%s) AS hcpcs_cranial_surgery
+  FROM hosp_hcpcsevents x
+  INNER JOIN _cohort_hadms h ON x.hadm_id = h.hadm_id
+  GROUP BY x.hadm_id
+", icd_in_clause("x.hcpcs_cd", cranial_surgery_hcpcs)))
+```
+
+```{r icu-treatment-icu-events}
+# --- ICU procedureevents (stay-scoped) ---------------------------------------
+pe_flags <- DBI::dbGetQuery(con, sprintf("
+  SELECT cs.stay_id,
+    BOOL_OR(pe.itemid IN (%s)) AS pe_icp_monitor,
+    BOOL_OR(pe.itemid = %d)    AS pe_pbto2,
+    BOOL_OR(pe.itemid IN (%s)) AS pe_evd,
+    BOOL_OR(pe.itemid IN (%s)) AS pe_tracheostomy,
+    BOOL_OR(pe.itemid = %d)    AS pe_cooling_catheter
+  FROM _cohort_stays cs
+  LEFT JOIN icu_procedureevents pe
+    ON pe.stay_id = cs.stay_id AND pe.itemid IN (%s)
+  GROUP BY cs.stay_id
+",
+  paste(itemid_pe_icp_monitor_all, collapse = ","),
+  itemid_pe_pbto2,
+  paste(c(itemid_pe_evd, itemid_pe_intravent_drain), collapse = ","),
+  paste(itemid_pe_trach_all, collapse = ","),
+  itemid_pe_cooling_catheter,
+  paste(unique(c(itemid_pe_icp_monitor_all, itemid_pe_trach_all,
+                 itemid_pe_cooling_catheter)), collapse = ",")))
+
+# --- ICU inputevents (stay-scoped); NMB = continuous infusion (rate NOT NULL) -
+ie_flags <- DBI::dbGetQuery(con, sprintf("
+  SELECT cs.stay_id,
+    BOOL_OR(ie.itemid IN (%s)) AS ie_mannitol,
+    BOOL_OR(ie.itemid IN (%s)) AS ie_hypertonic,
+    BOOL_OR(ie.itemid = %d)    AS ie_barbiturate,
+    BOOL_OR(ie.itemid IN (%s) AND ie.rate IS NOT NULL) AS ie_nmb,
+    BOOL_OR(ie.itemid = %d)    AS ie_levetiracetam,
+    BOOL_OR(ie.itemid = %d)    AS ie_fosphenytoin
+  FROM _cohort_stays cs
+  LEFT JOIN icu_inputevents ie
+    ON ie.stay_id = cs.stay_id AND ie.itemid IN (%s)
+  GROUP BY cs.stay_id
+",
+  paste(itemid_ie_mannitol, collapse = ","),
+  paste(itemid_ie_hypertonic_saline, collapse = ","),
+  itemid_ie_pentobarbital,
+  paste(itemid_nmb, collapse = ","),
+  itemid_ie_levetiracetam,
+  itemid_ie_fosphenytoin,
+  paste(unique(c(itemid_ie_mannitol, itemid_ie_hypertonic_saline,
+                 itemid_ie_pentobarbital, itemid_nmb,
+                 itemid_ie_levetiracetam, itemid_ie_fosphenytoin)), collapse = ",")))
+
+# --- ICU chartevents (stay-scoped): device-based TTM + measured ICP -----------
+ce_flags <- DBI::dbGetQuery(con, sprintf("
+  SELECT cs.stay_id,
+    BOOL_OR( (ce.itemid = %d AND ce.value IN (%s)) OR ce.itemid IN (%s) ) AS ce_temp_device,
+    BOOL_OR( ce.itemid IN (%s) AND ce.valuenum > 0 ) AS ce_icp_measured
+  FROM _cohort_stays cs
+  LEFT JOIN icu_chartevents ce
+    ON ce.stay_id = cs.stay_id AND ce.itemid IN (%s)
+  GROUP BY cs.stay_id
+",
+  itemid_ce_cooling_device_type,
+  paste(sprintf("'%s'", cooling_device_active_values), collapse = ","),
+  paste(itemid_ce_arctic_sun, collapse = ","),
+  paste(itemid_ce_icp, collapse = ","),
+  paste(unique(c(itemid_ce_cooling_device_type, itemid_ce_arctic_sun,
+                 itemid_ce_icp)), collapse = ",")))
+```
+
+```{r icu-treatment-prescriptions}
+# --- Prescriptions (hadm-scoped) ---------------------------------------------
+# Systemic steroid: exclude ophthalmic/topical/otic so the flag reflects systemic use.
+steroid_clause <- sprintf("(%s AND NOT regexp_matches(LOWER(p.drug), '%s'))",
+  drug_like_clause("p.drug", systemic_steroid_names), systemic_steroid_exclude_regex)
+# Hypertonic saline rx: exclude inhaled/nebulized 3% saline (mucus clearance).
+hts_rx_clause <- sprintf("(%s AND NOT regexp_matches(LOWER(p.drug), '%s'))",
+  drug_like_clause("p.drug", hypertonic_saline_rx_names), hypertonic_saline_exclude_regex)
+
+rx_flags <- DBI::dbGetQuery(con, sprintf("
+  SELECT p.hadm_id,
+    BOOL_OR(%s) AS rx_antiseizure,
+    BOOL_OR(%s) AS rx_reversal,
+    BOOL_OR(%s) AS rx_steroid,
+    BOOL_OR(%s) AS rx_mannitol,
+    BOOL_OR(%s) AS rx_hts
+  FROM hosp_prescriptions p
+  INNER JOIN _cohort_hadms h ON p.hadm_id = h.hadm_id
+  GROUP BY p.hadm_id
+",
+  drug_like_clause("p.drug", antiseizure_names),
+  drug_like_clause("p.drug", anticoag_reversal_names),
+  steroid_clause,
+  drug_like_clause("p.drug", mannitol_rx_names),
+  hts_rx_clause))
+```
+
+```{r icu-treatment-assemble}
+# Combine all sources into per-stay ever/never flags + 3 composites.
+# Absence (no matching record) -> FALSE.
+F <- function(x) tidyr::replace_na(x, FALSE)
+
+icu_treatment <- cohort_meta |>
+  dplyr::select(stay_id, hadm_id) |>
+  dplyr::left_join(proc_flags,  by = "hadm_id") |>
+  dplyr::left_join(hcpcs_flags, by = "hadm_id") |>
+  dplyr::left_join(pe_flags,    by = "stay_id") |>
+  dplyr::left_join(ie_flags,    by = "stay_id") |>
+  dplyr::left_join(ce_flags,    by = "stay_id") |>
+  dplyr::left_join(rx_flags,    by = "hadm_id") |>
+  dplyr::mutate(
+    # --- individual variables (OR across sources) ---
+    cranial_neurosurgery          = F(proc_cranial_surgery) | F(hcpcs_cranial_surgery),
+    decompressive_craniectomy     = F(proc_decompressive),
+    icp_monitor                   = F(proc_icp_monitor) | F(pe_icp_monitor) | F(ce_icp_measured),
+    pbto2_monitor                 = F(pe_pbto2),
+    evd_drain                     = F(proc_evd) | F(pe_evd),
+    tracheostomy_icu              = F(proc_tracheostomy) | F(pe_tracheostomy),
+    mannitol                      = F(ie_mannitol) | F(rx_mannitol),
+    hypertonic_saline             = F(ie_hypertonic) | F(rx_hts),
+    hyperosmolar_therapy          = mannitol | hypertonic_saline,
+    neuromuscular_blockade        = F(ie_nmb),
+    barbiturate_infusion          = F(ie_barbiturate),
+    antiseizure_med               = F(rx_antiseizure) | F(ie_levetiracetam) | F(ie_fosphenytoin),
+    temperature_management_device = F(ce_temp_device) | F(pe_cooling_catheter),
+    anticoag_reversal             = F(rx_reversal),
+    systemic_corticosteroid       = F(rx_steroid),
+    # --- composites (descriptive; primary stratified treatment-intensity measures) ---
+    any_cranial_neurosurgical_intervention =
+      cranial_neurosurgery | icp_monitor | evd_drain,
+    any_ich_directed_medical_therapy =
+      hyperosmolar_therapy | neuromuscular_blockade | barbiturate_infusion,
+    any_antiseizure_med = antiseizure_med
+  ) |>
+  dplyr::select(stay_id,
+    cranial_neurosurgery, decompressive_craniectomy,
+    icp_monitor, pbto2_monitor, evd_drain, tracheostomy_icu,
+    mannitol, hypertonic_saline, hyperosmolar_therapy,
+    neuromuscular_blockade, barbiturate_infusion, antiseizure_med,
+    temperature_management_device, anticoag_reversal, systemic_corticosteroid,
+    any_cranial_neurosurgical_intervention, any_ich_directed_medical_therapy,
+    any_antiseizure_med)
+
+log_decision("Stage 4", "ICU treatment intensity (SAP 5.7)",
+  "Descriptive ever/never over index ICU stay; 3 composites for stratified use",
+  paste("NOT baseline confounders (mediators of GCS->outcome).",
+        "TTM device = device-based cooling only (Fan/Ice Packs/None excluded);",
+        "labeled targeted temperature management of any indication, not therapeutic",
+        "hypothermia. NMB/barbiturate not ICP-specific; included as escalating-care",
+        "markers. Hypertonic-saline rx excludes inhaled/nebulized 3% saline."))
+
+cat("ICU treatment intensity (cohort N TRUE):\n")
+print(colSums(dplyr::select(icu_treatment, -stay_id)))
+```
+
+# 9. Assemble covariates_cohort
+
+```{r assemble}
+covariates_cohort <- cohort_meta |>
+  dplyr::left_join(charlson_combined, by = "hadm_id") |>
+  dplyr::left_join(sofa,              by = "stay_id") |>
+  dplyr::left_join(icdpic_combined,   by = "hadm_id") |>
+  dplyr::left_join(ed_vitals_hadm |> dplyr::select(-stay_id), by = "hadm_id") |>
+  dplyr::left_join(early_sed,         by = "stay_id") |>
+  dplyr::left_join(sed_duration,      by = "stay_id") |>
+  dplyr::left_join(sed_at_initial,    by = "stay_id") |>
+  dplyr::left_join(ed_sed_pyxis,      by = "hadm_id") |>
+  dplyr::left_join(intubation,        by = "stay_id") |>
+  dplyr::left_join(anticoag_combined, by = "hadm_id") |>
+  dplyr::left_join(icu_treatment,     by = "stay_id") |>
+  dplyr::mutate(
+    icd_coded_dementia_history = hadm_id %in% dementia_hadms,
+    icd_coded_seizure_proxy = hadm_id %in% seizure_hadms,
+    mechanism = mechanism_pre,
+    # ED flags: replace NA -> FALSE (no ED vital measurement)
+    ed_hypoxia_flag     = tidyr::replace_na(ed_hypoxia_flag, FALSE),
+    ed_hypotension_flag = tidyr::replace_na(ed_hypotension_flag, FALSE),
+    ed_sedative_analgesic_exposure = tidyr::replace_na(ed_sedative_analgesic_exposure, FALSE),
+    early_icu_sedation_analgesia_flag = tidyr::replace_na(early_icu_sedation_analgesia_flag, FALSE),
+    sedation_duration_icu_h = tidyr::replace_na(sedation_duration_icu_h, 0)
+  ) |>
+  dplyr::select(subject_id, hadm_id, stay_id,
+    # Charlson
+    charlson_index,
+    # SOFA
+    sofa_no_gcs, sofa_resp, sofa_coag, sofa_liver, sofa_cv, sofa_renal,
+    sofa_resp_missing, sofa_coag_missing, sofa_liver_missing,
+    sofa_cv_missing, sofa_renal_missing, sofa_no_gcs_n_missing,
+    # Mechanism
+    mechanism,
+    # ICDPIC-R
+    head_ais_max, iss, niss, max_extracranial_ais,
+    ais_chest, ais_abdomen, ais_pelvis, ais_spine, ais_extremity,
+    # ED + first-ICU-hour hypoxia/hypotension (with source breakdown per User decision)
+    ed_hypoxia_flag, ed_hypotension_flag, spo2_min_ed, sbp_min_ed,
+    ed_hypoxia_source, ed_hypotension_source,
+    # Sedation / analgesia (split at Initial GCS; combined for early-ICU
+    # 24h flag and duration so existing downstream usage is unchanged)
+    sedation_context_at_initial_gcs, analgesic_context_at_initial_gcs,
+    ed_sedative_analgesic_exposure,
+    early_icu_sedation_analgesia_flag, sedation_duration_icu_h,
+    # Intubation
+    intubation_time, intubation_timing_category, intubation_duration_icu_h,
+    # Anticoag
+    anticoagulant_at_admission, antiplatelet_at_admission,
+    anticoag_parenteral_at_admission,
+    anticoag_warfarin, anticoag_doac,
+    antiplatelet_aspirin, antiplatelet_p2y12,
+    # Dementia + ICD-coded seizure
+    icd_coded_dementia_history, icd_coded_seizure_proxy,
+    # ICU treatment intensity / process-of-care (SAP 5.7; descriptive, time-varying,
+    # NOT baseline confounders / model covariates — mediators of GCS->outcome)
+    cranial_neurosurgery, decompressive_craniectomy,
+    icp_monitor, pbto2_monitor, evd_drain, tracheostomy_icu,
+    mannitol, hypertonic_saline, hyperosmolar_therapy,
+    neuromuscular_blockade, barbiturate_infusion, antiseizure_med,
+    temperature_management_device, anticoag_reversal, systemic_corticosteroid,
+    any_cranial_neurosurgical_intervention, any_ich_directed_medical_therapy,
+    any_antiseizure_med
+  )
+
+arrow::write_parquet(covariates_cohort, file.path(out_data_dir, "covariates_cohort.parquet"))
+cat("covariates_cohort.parquet rows:", nrow(covariates_cohort),
+    "cols:", ncol(covariates_cohort), "\n")
+```
+
+# 10. Self-check
+
+```{r self-check}
+stopifnot(nrow(covariates_cohort) == nrow(cohort_meta))
+stopifnot(all(covariates_cohort$sofa_no_gcs >= 0 & covariates_cohort$sofa_no_gcs <= 20))
+stopifnot(all(covariates_cohort$mechanism %in% c("Blunt", "Penetrating")))
+stopifnot(all(covariates_cohort$intubation_timing_category %in%
+              c("already_intubated_at_icu_admission", "new_in_icu", "no_invasive_vent_evidence")))
+
+# ICU treatment intensity (SAP 5.7): logical, non-missing, composites consistent
+icu_tx_cols <- c("cranial_neurosurgery","decompressive_craniectomy","icp_monitor",
+  "pbto2_monitor","evd_drain","tracheostomy_icu","mannitol","hypertonic_saline",
+  "hyperosmolar_therapy","neuromuscular_blockade","barbiturate_infusion",
+  "antiseizure_med","temperature_management_device","anticoag_reversal",
+  "systemic_corticosteroid","any_cranial_neurosurgical_intervention",
+  "any_ich_directed_medical_therapy","any_antiseizure_med")
+stopifnot(all(vapply(covariates_cohort[icu_tx_cols], is.logical, logical(1))))
+stopifnot(!anyNA(covariates_cohort[icu_tx_cols]))
+stopifnot(with(covariates_cohort, all(!decompressive_craniectomy | cranial_neurosurgery)))
+stopifnot(with(covariates_cohort, all(hyperosmolar_therapy == (mannitol | hypertonic_saline))))
+stopifnot(with(covariates_cohort, all(any_cranial_neurosurgical_intervention ==
+              (cranial_neurosurgery | icp_monitor | evd_drain))))
+stopifnot(with(covariates_cohort, all(any_ich_directed_medical_therapy ==
+              (hyperosmolar_therapy | neuromuscular_blockade | barbiturate_infusion))))
+stopifnot(with(covariates_cohort, all(any_antiseizure_med == antiseizure_med)))
+cat("Stage 4 self-check: PASS\n")
+```
+
+```{r summary}
+cat("Charlson distribution:\n"); print(summary(covariates_cohort$charlson_index))
+cat("\nSOFA-no-GCS distribution:\n"); print(summary(covariates_cohort$sofa_no_gcs))
+cat("\nIntubation timing:\n"); print(table(covariates_cohort$intubation_timing_category))
+cat("\nED hypoxia / hypotension:\n");
+print(table(covariates_cohort$ed_hypoxia_flag, covariates_cohort$ed_hypotension_flag, dnn = c("hypoxia", "hypotension")))
+cat("\nAnticoag/antiplatelet exposure (cohort N):\n")
+print(colSums(covariates_cohort[, c("anticoagulant_at_admission","antiplatelet_at_admission",
+                                     "anticoag_parenteral_at_admission",
+                                     "anticoag_warfarin","anticoag_doac",
+                                     "antiplatelet_aspirin","antiplatelet_p2y12")]))
+cat("\nDementia / ICD-coded seizure proxy:\n")
+cat("  dementia history:", sum(covariates_cohort$icd_coded_dementia_history), "\n")
+cat("  seizure proxy:   ", sum(covariates_cohort$icd_coded_seizure_proxy), "\n")
+cat("\nICU treatment intensity (SAP 5.7) — cohort N TRUE:\n")
+print(colSums(covariates_cohort[, icu_tx_cols]))
+```
+
+```{r cleanup}
+DBI::dbExecute(con, "DROP TABLE IF EXISTS _cohort_stays")
+DBI::dbExecute(con, "DROP TABLE IF EXISTS _cohort_hadms")
+DBI::dbExecute(con, "DROP TABLE IF EXISTS _vent_set")
+DBI::dbExecute(con, "DROP TABLE IF EXISTS _o2")
+DBI::dbExecute(con, "DROP TABLE IF EXISTS _vent")
+DBI::dbDisconnect(con, shutdown = TRUE)
+```

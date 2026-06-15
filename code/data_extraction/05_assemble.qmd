@@ -1,0 +1,1081 @@
+---
+title: "GCS2.0 Stage 5 — Assemble gcs2_cohort.parquet + measurement_vulnerability + final QC"
+date: today
+---
+
+<!--
+PURPOSE
+=======
+Stage 5 is the final assembly stage. It joins everything Stages 1-4
+produced into a single analytic table, computes the measurement-
+vulnerability summaries used in Paper 1, and runs the read-only audit
+that proves the MIMIC database was not mutated during extraction.
+
+Specifically, Stage 5:
+
+  1. Joins the screened cohort × initial_gcs × outcomes × covariates into one
+     wide frame, then splits it into `gcs2_cohort` (primary analytic cohort,
+     G1–G10) and `gcs2_eligible` (eligible cohort, G1–G9).
+  2. Adds per-hadm TBI ICD code lists and `tbi_source` (hosp / ed / both)
+     metadata.
+  3. Applies the gate-order-(b) tail AFTER Head AIS is derived, keeping the
+     Initial-GCS gate LAST:
+       G8  — Head AIS >= 2 (excludes Head AIS 1 / missing severity)
+       G9  — ED-only non-TBI competing-cause exclusion among Head AIS 2 stays
+       G10 — complete Initial GCS triplet (analytic-cohort-defining gate)
+     The eligible cohort (G1–G9) is written separately as
+     `gcs2_eligible.parquet` to serve as the GCS-missing selection denominator;
+     the primary analytic cohort is eligible ∧ G10.
+  4. Pulls pupil values at Initial GCS (resolved itemids from Stage 0)
+     within `intime ± 2h`.
+  5. Tags every output row with provenance: MIMIC-IV / MIMIC-IV-ED
+     versions, extraction datetime, codelists SHA hash, SQL bundle hash,
+     reference_sql commit hash.
+  6. Filters `gcs2_serial.parquet` and `gcs2_landmark_daily.parquet`
+     down to the final extended-cohort stay set and re-writes them.
+  7. Builds `measurement_vulnerability.parquet` — Untestable rates by
+     E/V/M/Total component, broken down by untestable_reason
+     (intubation / sedation_context / other), stratified across overall,
+     race_5cat, sex, age_group_4cat, and lep_proxy.
+  8. Runs the final read-only audit (`mimic_db_audit()` PRE vs POST) and
+     a schema sanity self-check.
+
+INPUTS  (all produced by Stages 0-4)
+====================================
+  - cohort_ids.parquet, initial_gcs_cohort.parquet, outcomes_cohort.parquet,
+    covariates_cohort.parquet, gcs2_serial.parquet,
+    gcs2_landmark_daily.parquet, setup_resolved_itemids.parquet
+  - `_mimic_db_audit_pre.rds`
+
+OUTPUTS
+=======
+  - `output/data/gcs2_cohort.parquet`                — primary analytic table
+                                                       (G1–G10)
+  - `output/data/gcs2_eligible.parquet`              — eligible cohort (G1–G9),
+                                                       GCS-missing selection
+                                                       denominator
+  - `output/data/gcs2_serial.parquet`                — re-filtered serial GCS
+  - `output/data/gcs2_landmark_daily.parquet`       — re-filtered landmark
+  - `output/data/measurement_vulnerability.parquet` — vulnerability summaries
+
+INVARIANTS ENFORCED
+===================
+  - `nrow(gcs2_cohort)   == sum(cohort_member_liberal)`  (analytic, G1–G10)
+  - `nrow(gcs2_eligible) == sum(eligible_member_liberal)` (G1–G9)
+  - `nrow(outcomes_cohort) == nrow(covariates_cohort) == n screened (G1–G7)`
+  - `nrow(initial_gcs) == n screened-with-complete-GCS (G10 flag)`
+  - `cohort_member_strict ⊆ cohort_member_liberal ⊆ eligible_member_liberal`
+  - MIMIC DuckDB file mtime + size unchanged between Stage 0 and Stage 5
+-->
+
+```{r setup, message=FALSE, warning=FALSE}
+suppressPackageStartupMessages({
+  library(DBI); library(duckdb); library(dplyr); library(tidyr)
+  library(arrow); library(lubridate); library(knitr); library(digest)
+})
+source("R/db.R"); source("R/codelists.R"); source("R/helpers.R")
+
+project_root <- normalizePath("../..")
+out_data_dir <- file.path(project_root, "output", "data")
+out_reports_dir <- file.path(project_root, "output", "reports")
+
+# Buffered parquet read (no file memory-mapping). Use this for any file we
+# later overwrite in place, because on Windows arrow's default mmap-backed read
+# keeps the file locked and blocks the rewrite (Windows error 1224).
+read_parquet_buffered <- function(path) {
+  arrow::read_parquet(
+    arrow::BufferReader$create(readBin(path, "raw", n = file.info(path)$size))
+  )
+}
+
+cohort_ids        <- arrow::read_parquet(file.path(out_data_dir, "cohort_ids.parquet"))
+initial_gcs       <- arrow::read_parquet(file.path(out_data_dir, "initial_gcs_cohort.parquet"))
+outcomes_cohort   <- arrow::read_parquet(file.path(out_data_dir, "outcomes_cohort.parquet"))
+covariates_cohort <- arrow::read_parquet(file.path(out_data_dir, "covariates_cohort.parquet"))
+# serial + landmark are rewritten in place in Section 5 → buffered read.
+gcs2_serial_full  <- read_parquet_buffered(file.path(out_data_dir, "gcs2_serial.parquet"))
+gcs2_landmark     <- read_parquet_buffered(file.path(out_data_dir, "gcs2_landmark_daily.parquet"))
+setup_itemids     <- arrow::read_parquet(file.path(out_data_dir, "setup_resolved_itemids.parquet"))
+
+cat("cohort_ids rows:", nrow(cohort_ids),
+    " | initial_gcs:", nrow(initial_gcs),
+    " | outcomes:", nrow(outcomes_cohort),
+    " | covariates:", nrow(covariates_cohort), "\n")
+```
+
+# 1. TBI ICD codes per hadm + tbi_source
+
+```{r tbi-icd-meta}
+con <- connect_mimic()
+# (b)-ordering: cohort_ids now holds the screened cohort (G1–G7). TBI-source
+# and ED competing-cause metadata are gathered over the whole screened set so
+# the severity (G8) and competing-cause (G9) gates can be applied below.
+cohort_hadms <- unique(cohort_ids$hadm_id[cohort_ids$screened_member_liberal])
+
+tbi_clause <- tbi_icd_clause(
+  col_code = "icd_code", col_version = "icd_version")
+
+tbi_hosp <- DBI::dbGetQuery(con, sprintf("
+  SELECT hadm_id, LIST(DISTINCT icd_code) AS icd_codes
+  FROM hosp_diagnoses_icd
+  WHERE %s AND hadm_id IN (%s)
+  GROUP BY hadm_id
+", tbi_clause, paste(cohort_hadms, collapse = ",")))
+
+tbi_ed_hadms <- DBI::dbGetQuery(con, sprintf("
+  SELECT DISTINCT e.hadm_id
+  FROM ed_diagnosis ed
+  INNER JOIN ed_edstays e ON ed.stay_id = e.stay_id
+  WHERE e.hadm_id IN (%s) AND %s
+", paste(cohort_hadms, collapse = ","),
+   tbi_icd_clause(col_code = "ed.icd_code",
+                  col_version = "ed.icd_version")))$hadm_id
+
+# Build hadm-level metadata: tbi_icd_codes + tbi_source
+tbi_meta <- data.frame(hadm_id = cohort_hadms) |>
+  dplyr::left_join(tbi_hosp, by = "hadm_id") |>
+  dplyr::mutate(
+    in_hosp = !sapply(icd_codes, function(x) is.null(x) || length(x) == 0),
+    in_ed   = hadm_id %in% tbi_ed_hadms,
+    tbi_source = dplyr::case_when(
+      in_hosp & in_ed ~ "both",
+      in_hosp         ~ "hosp",
+      in_ed           ~ "ed",
+      TRUE            ~ NA_character_
+    )
+  ) |>
+  dplyr::rename(tbi_icd_codes = icd_codes) |>
+  dplyr::select(hadm_id, tbi_icd_codes, tbi_source)
+
+cat("TBI source distribution:\n"); print(table(tbi_meta$tbi_source, useNA = "ifany"))
+```
+
+# 1b. ED-only non-TBI competing-cause metadata
+
+```{r ed-competing-cause-meta}
+# Operational definition:
+#   ED diagnosis only, any ED seq_num; hospital diagnoses are intentionally
+#   not used. The exclusion itself is applied after Head AIS is joined:
+#   after Head AIS 1 is excluded, Head AIS 2 AND any ED code matches
+#   non_tbi_competing_cause_icd_clause().
+ed_competing_clause <- non_tbi_competing_cause_icd_clause(
+  col_code = "ed.icd_code",
+  col_version = "ed.icd_version"
+)
+
+ed_competing_raw <- DBI::dbGetQuery(con, sprintf("
+  SELECT DISTINCT e.hadm_id,
+         ed.seq_num,
+         ed.icd_version,
+         ed.icd_code,
+         ed.icd_title
+  FROM ed_diagnosis ed
+  INNER JOIN ed_edstays e ON ed.stay_id = e.stay_id
+  WHERE e.hadm_id IN (%s)
+    AND ed.icd_code IS NOT NULL
+    AND ed.icd_version IN (9, 10)
+    AND %s
+", paste(cohort_hadms, collapse = ","), ed_competing_clause))
+
+collapse_sorted_unique <- function(x) {
+  x <- sort(unique(stats::na.omit(as.character(x))))
+  if (length(x) == 0) return(NA_character_)
+  paste(x, collapse = "; ")
+}
+
+if (nrow(ed_competing_raw) == 0) {
+  ed_competing_meta <- data.frame(
+    hadm_id = integer(),
+    ed_competing_cause_min_seq = integer(),
+    ed_competing_cause_n_codes = integer(),
+    ed_competing_cause_icd_codes = character(),
+    ed_competing_cause_icd_titles = character()
+  )
+} else {
+  ed_competing_meta <- ed_competing_raw |>
+    dplyr::arrange(hadm_id, seq_num, icd_version, icd_code) |>
+    dplyr::mutate(
+      code_title = paste0(
+        icd_code, " (ICD-", icd_version, "): ",
+        dplyr::if_else(is.na(icd_title), "", icd_title)
+      )
+    ) |>
+    dplyr::group_by(hadm_id) |>
+    dplyr::summarise(
+      ed_competing_cause_min_seq = if (all(is.na(seq_num))) {
+        NA_integer_
+      } else {
+        min(seq_num, na.rm = TRUE)
+      },
+      ed_competing_cause_n_codes = dplyr::n_distinct(icd_code),
+      ed_competing_cause_icd_codes = collapse_sorted_unique(icd_code),
+      ed_competing_cause_icd_titles = collapse_sorted_unique(code_title),
+      .groups = "drop"
+    )
+}
+
+cat("ED competing-cause hadms before Head AIS gate:",
+    nrow(ed_competing_meta), "\n")
+```
+
+# 2. Pupil values at Initial GCS (chartevents in intime ±2h, earliest non-NA)
+
+```{r pupil}
+pupil_itemids <- setup_itemids[
+  setup_itemids$group == "pupil" & !is.na(setup_itemids$itemid),
+  c("category", "itemid")
+]
+pupil_map <- setNames(pupil_itemids$itemid, pupil_itemids$category)
+
+DBI::dbWriteTable(con, "_cohort_intimes",
+  cohort_ids[cohort_ids$screened_member_liberal,
+             c("stay_id", "intime")],
+  overwrite = TRUE, temporary = TRUE)
+
+if (nrow(pupil_itemids) == 0) {
+  pupil_wide <- initial_gcs |>
+    dplyr::select(stay_id) |>
+    dplyr::mutate(
+      pupil_left_reactive_first = NA,
+      pupil_right_reactive_first = NA,
+      pupil_left_size_mm_first = NA_real_,
+      pupil_right_size_mm_first = NA_real_,
+      pupil_left_size_cat_first = NA_character_,
+      pupil_right_size_cat_first = NA_character_,
+      pupil_size_surgical_first = FALSE
+    )
+} else {
+  pupil_ids_sql <- paste(pupil_itemids$itemid, collapse = ",")
+  pupil_raw <- DBI::dbGetQuery(con, sprintf("
+    SELECT ce.stay_id, ce.charttime, ce.storetime, ce.itemid, ce.value, ce.valuenum
+    FROM icu_chartevents ce
+    INNER JOIN _cohort_intimes c ON ce.stay_id = c.stay_id
+    WHERE ce.itemid IN (%s)
+      AND ce.charttime BETWEEN c.intime - INTERVAL '2 hours' AND c.intime + INTERVAL '2 hours'
+  ", pupil_ids_sql))
+
+  # Pick earliest charttime per stay_id x itemid; if duplicated, take latest storetime.
+  pupil_first <- pupil_raw |>
+    dplyr::arrange(stay_id, itemid, charttime, dplyr::desc(storetime)) |>
+    dplyr::group_by(stay_id, itemid) |>
+    dplyr::slice_head(n = 1) |>
+    dplyr::ungroup() |>
+    dplyr::mutate(
+      category = dplyr::case_when(
+        itemid == pupil_map["response_left"]  ~ "response_left",
+        itemid == pupil_map["response_right"] ~ "response_right",
+        itemid == pupil_map["size_left"]      ~ "size_left",
+        itemid == pupil_map["size_right"]     ~ "size_right"
+      )
+    )
+
+  # Normalize: response = TRUE if value indicates reactive; FALSE if fixed/nonreactive.
+  classify_pupil_reactive <- function(value) {
+    v <- toupper(trimws(value))
+    dplyr::case_when(
+      is.na(v) ~ NA,
+      grepl("BRISK|SLUGGISH|REACTIVE", v) & !grepl("NON", v) ~ TRUE,
+      grepl("NONREACTIVE|NON-REACTIVE|FIXED", v) ~ FALSE,
+      TRUE ~ NA
+    )
+  }
+
+  # Bedside pupil size is charted as TEXT (e.g. '3mm', 'Pinpoint', 'Surgical',
+  # 'Fully Dilated') with valuenum = NULL, so parse the text into numeric mm.
+  # Pinpoint -> 1, Fully Dilated -> 8, Surgical -> NA (surgically altered pupil,
+  # not a physiologic diameter). The raw category and a surgical flag are kept.
+  parse_pupil_size_mm <- function(value) {
+    vl <- tolower(trimws(as.character(value)))
+    dplyr::case_when(
+      is.na(vl) | vl == ""                    ~ NA_real_,
+      grepl("^[0-9]+(\\.[0-9]+)?\\s*mm$", vl) ~ suppressWarnings(as.numeric(sub("\\s*mm$", "", vl))),
+      grepl("^[0-9]+(\\.[0-9]+)?$", vl)       ~ suppressWarnings(as.numeric(vl)),
+      vl == "pinpoint"                        ~ 1,
+      vl == "fully dilated"                   ~ 8,
+      vl == "surgical"                        ~ NA_real_,
+      TRUE                                    ~ NA_real_
+    )
+  }
+
+  pupil_wide <- pupil_first |>
+    dplyr::select(stay_id, category, value, valuenum) |>
+    tidyr::pivot_wider(
+      names_from = category,
+      values_from = c(value, valuenum),
+      names_glue = "{category}_{.value}"
+    )
+
+  cols_to_check <- c("response_left_value", "response_right_value",
+                     "size_left_value", "size_right_value",
+                     "size_left_valuenum", "size_right_valuenum")
+  for (col in cols_to_check) {
+    if (!(col %in% names(pupil_wide))) pupil_wide[[col]] <- NA
+  }
+
+  pupil_wide <- pupil_wide |>
+    dplyr::transmute(
+      stay_id,
+      pupil_left_reactive_first  = classify_pupil_reactive(response_left_value),
+      pupil_right_reactive_first = classify_pupil_reactive(response_right_value),
+      pupil_left_size_mm_first   = parse_pupil_size_mm(size_left_value),
+      pupil_right_size_mm_first  = parse_pupil_size_mm(size_right_value),
+      pupil_left_size_cat_first  = as.character(size_left_value),
+      pupil_right_size_cat_first = as.character(size_right_value),
+      pupil_size_surgical_first  =
+        tidyr::replace_na(tolower(trimws(as.character(size_left_value)))  == "surgical", FALSE) |
+        tidyr::replace_na(tolower(trimws(as.character(size_right_value))) == "surgical", FALSE)
+    )
+}
+
+cat("Pupil values resolved for stays:", nrow(pupil_wide), "/", nrow(initial_gcs), "\n")
+```
+
+# 3. Provenance metadata
+
+```{r provenance}
+codelists_hash <- digest::digest(readLines("R/codelists.R"), algo = "sha256")
+helpers_hash   <- digest::digest(readLines("R/helpers.R"),   algo = "sha256")
+db_hash        <- digest::digest(readLines("R/db.R"),         algo = "sha256")
+sql_hash       <- digest::digest(
+  list(
+    readLines("00_setup.qmd"),
+    readLines("01_cohort.qmd"),
+    readLines("02_gcs_exposure_serial.qmd"),
+    readLines("03_outcomes_landmark.qmd"),
+    readLines("04_covariates.qmd"),
+    readLines("05_assemble.qmd")
+  ), algo = "sha256")
+
+provenance <- list(
+  mimic_iv_version    = "v3.1",
+  mimic_iv_ed_version = "v2.2",
+  extraction_datetime = format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z"),
+  codelists_hash      = substr(codelists_hash, 1, 16),
+  sql_hash            = substr(sql_hash, 1, 16),
+  reference_sql_commit_hash = "57069783095e7770e66ea97da264c0200078ddbf"
+)
+print(provenance)
+```
+
+# 4. Build gcs2_cohort.parquet
+
+```{r gcs2-cohort-build}
+cohort_ext <- cohort_ids |>
+  dplyr::filter(screened_member_liberal) |>
+  dplyr::left_join(tbi_meta,             by = "hadm_id") |>
+  dplyr::left_join(initial_gcs,          by = c("subject_id", "hadm_id", "stay_id")) |>
+  dplyr::left_join(pupil_wide,           by = "stay_id") |>
+  dplyr::left_join(outcomes_cohort,      by = c("subject_id", "hadm_id", "stay_id")) |>
+  dplyr::left_join(covariates_cohort,    by = c("subject_id", "hadm_id", "stay_id")) |>
+  dplyr::left_join(ed_competing_meta,     by = "hadm_id") |>
+  dplyr::mutate(
+    ed_competing_cause_n_codes = tidyr::replace_na(
+      ed_competing_cause_n_codes, 0L),
+
+    # --- Gate ordering (b): clinical-severity (G8) and competing-cause (G9)
+    # --- gates precede the Initial-GCS gate (G10). The base is the screened
+    # --- cohort (G1–G7) carried from Stage 1. GCS-completeness is the LAST
+    # --- gate so that the eligible cohort (G1–G9) is a GCS-independent
+    # --- selection denominator. ---
+
+    # G8 — Head AIS >= 2 (excludes Head AIS 1 and missing-severity stays).
+    cohort_member_strict_pre_head_ais_minimum  = screened_member_strict,
+    cohort_member_liberal_pre_head_ais_minimum = screened_member_liberal,
+    gate_g8_head_ais_ge2 =
+      !is.na(head_ais_max) & head_ais_max >= 2,
+    cohort_member_strict_pre_competing =
+      cohort_member_strict_pre_head_ais_minimum & gate_g8_head_ais_ge2,
+    cohort_member_liberal_pre_competing =
+      cohort_member_liberal_pre_head_ais_minimum & gate_g8_head_ais_ge2,
+
+    # G9 — No ED-only non-TBI competing cause among remaining Head AIS 2 stays.
+    non_tbi_competing_cause_of_impaired_consciousness =
+      !is.na(head_ais_max) &
+      head_ais_max == 2 &
+      ed_competing_cause_n_codes > 0,
+    gate_g9_no_non_tbi_competing_cause =
+      !non_tbi_competing_cause_of_impaired_consciousness,
+
+    # Eligible cohort (G1–G9): all clinical eligibility WITHOUT the GCS gate.
+    # This is the selection denominator for the GCS-missing analysis.
+    eligible_member_strict =
+      cohort_member_strict_pre_competing & gate_g9_no_non_tbi_competing_cause,
+    eligible_member_liberal =
+      cohort_member_liberal_pre_competing & gate_g9_no_non_tbi_competing_cause,
+
+    # G10 — complete Initial GCS triplet (analytic-cohort-defining gate).
+    # gate_g10_initial_gcs is carried from Stage 1; cohort_member_* is the
+    # FINAL primary analytic cohort = eligible ∧ G10.
+    cohort_member_strict  = eligible_member_strict  & gate_g10_initial_gcs,
+    cohort_member_liberal = eligible_member_liberal & gate_g10_initial_gcs
+  )
+
+head_ais_minimum_impact <- data.frame(
+  cohort = c("strict", "liberal"),
+  n_before = c(
+    sum(cohort_ext$cohort_member_strict_pre_head_ais_minimum,
+        na.rm = TRUE),
+    sum(cohort_ext$cohort_member_liberal_pre_head_ais_minimum,
+        na.rm = TRUE)
+  ),
+  n_head_ais_1_excluded = c(
+    sum(cohort_ext$cohort_member_strict_pre_head_ais_minimum &
+          !is.na(cohort_ext$head_ais_max) & cohort_ext$head_ais_max == 1,
+        na.rm = TRUE),
+    sum(cohort_ext$cohort_member_liberal_pre_head_ais_minimum &
+          !is.na(cohort_ext$head_ais_max) & cohort_ext$head_ais_max == 1,
+        na.rm = TRUE)
+  ),
+  n_after_head_ais_minimum = c(
+    sum(cohort_ext$cohort_member_strict_pre_competing, na.rm = TRUE),
+    sum(cohort_ext$cohort_member_liberal_pre_competing, na.rm = TRUE)
+  )
+)
+
+non_tbi_competing_impact <- data.frame(
+  cohort = c("strict", "liberal"),
+  n_before = c(
+    sum(cohort_ext$cohort_member_strict_pre_competing, na.rm = TRUE),
+    sum(cohort_ext$cohort_member_liberal_pre_competing, na.rm = TRUE)
+  ),
+  n_head_ais_2 = c(
+    sum(cohort_ext$cohort_member_strict_pre_competing &
+          !is.na(cohort_ext$head_ais_max) & cohort_ext$head_ais_max == 2,
+        na.rm = TRUE),
+    sum(cohort_ext$cohort_member_liberal_pre_competing &
+          !is.na(cohort_ext$head_ais_max) & cohort_ext$head_ais_max == 2,
+        na.rm = TRUE)
+  ),
+  n_excluded = c(
+    sum(cohort_ext$cohort_member_strict_pre_competing &
+          cohort_ext$non_tbi_competing_cause_of_impaired_consciousness,
+        na.rm = TRUE),
+    sum(cohort_ext$cohort_member_liberal_pre_competing &
+          cohort_ext$non_tbi_competing_cause_of_impaired_consciousness,
+        na.rm = TRUE)
+  ),
+  n_after = c(
+    # after competing-cause exclusion = eligible cohort (G1–G9), BEFORE the
+    # GCS gate; the GCS-driven drop to the analytic cohort is reported separately.
+    sum(cohort_ext$eligible_member_strict, na.rm = TRUE),
+    sum(cohort_ext$eligible_member_liberal, na.rm = TRUE)
+  )
+)
+
+non_tbi_competing_by_head_ais <- cohort_ext |>
+  dplyr::filter(!is.na(head_ais_max), head_ais_max == 2) |>
+  dplyr::group_by(head_ais_max) |>
+  dplyr::summarise(
+    strict_before = sum(cohort_member_strict_pre_competing, na.rm = TRUE),
+    strict_excluded = sum(
+      cohort_member_strict_pre_competing &
+        non_tbi_competing_cause_of_impaired_consciousness,
+      na.rm = TRUE
+    ),
+    strict_after = sum(eligible_member_strict, na.rm = TRUE),
+    liberal_before = sum(cohort_member_liberal_pre_competing, na.rm = TRUE),
+    liberal_excluded = sum(
+      cohort_member_liberal_pre_competing &
+        non_tbi_competing_cause_of_impaired_consciousness,
+      na.rm = TRUE
+    ),
+    liberal_after = sum(eligible_member_liberal, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# G10 (Initial GCS) impact: drop from the eligible cohort (G1–G9) to the
+# primary analytic cohort (G1–G10) due to missing/incomplete Initial GCS.
+gcs_completeness_impact <- data.frame(
+  cohort = c("strict", "liberal"),
+  n_before = c(  # eligible (G1–G9)
+    sum(cohort_ext$eligible_member_strict,  na.rm = TRUE),
+    sum(cohort_ext$eligible_member_liberal, na.rm = TRUE)
+  ),
+  n_gcs_missing = c(
+    sum(cohort_ext$eligible_member_strict  & !cohort_ext$gate_g10_initial_gcs, na.rm = TRUE),
+    sum(cohort_ext$eligible_member_liberal & !cohort_ext$gate_g10_initial_gcs, na.rm = TRUE)
+  ),
+  n_after = c(   # primary analytic cohort (G1–G10)
+    sum(cohort_ext$cohort_member_strict,  na.rm = TRUE),
+    sum(cohort_ext$cohort_member_liberal, na.rm = TRUE)
+  )
+)
+
+head_ais1_excluded <- cohort_ext |>
+  dplyr::filter(
+    !is.na(head_ais_max),
+    head_ais_max == 1,
+    cohort_member_liberal_pre_head_ais_minimum
+  ) |>
+  dplyr::transmute(
+    subject_id, hadm_id, stay_id,
+    cohort_member_strict_pre_head_ais_minimum,
+    cohort_member_liberal_pre_head_ais_minimum,
+    head_ais_max, iss, niss,
+    initial_gcs_total,
+    initial_gcs_intubated,
+    intubation_timing_category,
+    first_careunit,
+    hospital_expire_flag,
+    ed_competing_cause_min_seq,
+    ed_competing_cause_n_codes,
+    ed_competing_cause_icd_codes,
+    ed_competing_cause_icd_titles,
+    tbi_icd_codes = vapply(tbi_icd_codes, collapse_sorted_unique, character(1))
+  )
+
+non_tbi_competing_excluded <- cohort_ext |>
+  dplyr::filter(
+    cohort_member_liberal_pre_competing,
+    non_tbi_competing_cause_of_impaired_consciousness
+  ) |>
+  dplyr::transmute(
+    subject_id, hadm_id, stay_id,
+    cohort_member_strict_pre_competing,
+    cohort_member_liberal_pre_competing,
+    head_ais_max, iss, niss,
+    initial_gcs_total,
+    initial_gcs_intubated,
+    intubation_timing_category,
+    first_careunit,
+    hospital_expire_flag,
+    ed_competing_cause_min_seq,
+    ed_competing_cause_n_codes,
+    ed_competing_cause_icd_codes,
+    ed_competing_cause_icd_titles,
+    tbi_icd_codes = vapply(tbi_icd_codes, collapse_sorted_unique, character(1))
+  )
+
+utils::write.csv(
+  head_ais_minimum_impact,
+  file.path(out_reports_dir,
+            "head_ais_minimum_exclusion_impact.csv"),
+  row.names = FALSE
+)
+utils::write.csv(
+  head_ais1_excluded,
+  file.path(out_reports_dir,
+            "head_ais1_excluded_cases.csv"),
+  row.names = FALSE
+)
+utils::write.csv(
+  non_tbi_competing_impact,
+  file.path(out_reports_dir,
+            "non_tbi_competing_cause_exclusion_impact.csv"),
+  row.names = FALSE
+)
+utils::write.csv(
+  non_tbi_competing_by_head_ais,
+  file.path(out_reports_dir,
+            "non_tbi_competing_cause_exclusion_by_head_ais.csv"),
+  row.names = FALSE
+)
+utils::write.csv(
+  non_tbi_competing_excluded,
+  file.path(out_reports_dir,
+            "non_tbi_competing_cause_excluded_cases.csv"),
+  row.names = FALSE
+)
+utils::write.csv(
+  gcs_completeness_impact,
+  file.path(out_reports_dir,
+            "gcs_completeness_exclusion_impact.csv"),
+  row.names = FALSE
+)
+cat("Head AIS minimum exclusion impact:\n")
+print(head_ais_minimum_impact)
+cat("Non-TBI competing-cause exclusion impact:\n")
+print(non_tbi_competing_impact)
+cat("Initial-GCS completeness impact (eligible -> analytic):\n")
+print(gcs_completeness_impact)
+
+# Build the full analytic-variable frame on the screened set (G1–G7), then
+# split into the primary analytic cohort (cohort_member_*, G1–G10) and the
+# eligible cohort (eligible_member_*, G1–G9 retaining GCS-missing patients).
+cohort_built <- cohort_ext |>
+  dplyr::transmute(
+    # Identifiers
+    subject_id, hadm_id, stay_id,
+    # Demographics & strata (raw + recoded; 4 axes)
+    age,
+    age_topcoded_91,
+    age_group_4cat,
+    age_binary_ge75,
+    sex,
+    race,
+    race_5cat,
+    race_unknown,
+    race_binary_white_vs_other,
+    language,
+    language_3cat,
+    language_unknown,
+    lep_proxy,
+    insurance,
+    # Cohort definition
+    tbi_icd_codes,
+    tbi_source,
+    mechanism,
+    polytrauma_strict,
+    polytrauma_liberal,
+    polytrauma_chest, polytrauma_abdomen, polytrauma_pelvis,
+    polytrauma_spine, polytrauma_extremity,
+    cohort_member_strict_pre_head_ais_minimum,
+    cohort_member_liberal_pre_head_ais_minimum,
+    gate_g8_head_ais_ge2,
+    cohort_member_strict_pre_competing,
+    cohort_member_liberal_pre_competing,
+    non_tbi_competing_cause_of_impaired_consciousness,
+    gate_g9_no_non_tbi_competing_cause,
+    eligible_member_strict,
+    eligible_member_liberal,
+    gate_g10_initial_gcs,
+    ed_competing_cause_min_seq,
+    ed_competing_cause_n_codes,
+    ed_competing_cause_icd_codes,
+    ed_competing_cause_icd_titles,
+    cohort_member_strict,
+    cohort_member_liberal,
+    first_careunit,
+    ed_intime, ed_outtime, admittime, dischtime,
+    intime, outtime, icu_los_days,
+    # Initial GCS
+    initial_gcs_eye, initial_gcs_verbal, initial_gcs_motor, initial_gcs_total,
+    initial_gcs_eye_untestable, initial_gcs_verbal_untestable, initial_gcs_motor_untestable,
+    initial_gcs_has_untestable,
+    initial_gcs_untestable_reason,
+    initial_gcs_communication_context,
+    initial_gcs_charttime, initial_gcs_offset_from_intime_min,
+    initial_gcs_intubated, initial_gcs_sedated, initial_gcs_nmb,
+    initial_gcs_after_ed_outtime,
+    initial_gcs_eye_value_text, initial_gcs_verbal_value_text, initial_gcs_motor_value_text,
+    # Pupil
+    pupil_left_reactive_first, pupil_right_reactive_first,
+    pupil_left_size_mm_first, pupil_right_size_mm_first,
+    pupil_left_size_cat_first, pupil_right_size_cat_first,
+    pupil_size_surgical_first,
+    # Outcomes
+    gcs_icu_discharge_eye, gcs_icu_discharge_verbal, gcs_icu_discharge_motor, gcs_icu_discharge_total,
+    gcs_icu_discharge_charttime,
+    gcs_eye_last_pre_discharge, gcs_verbal_last_pre_discharge,
+    gcs_motor_last_pre_discharge, gcs_total_last_pre_discharge,
+    gcs_icu_discharge_missing,
+    primary_composite_favorable_icu_dc,
+    primary_composite_favorable_icu_dc_missing_unfav,
+    primary_composite_strict_full_recovery,
+    favorable_day_3_main,  favorable_day_7_main,  favorable_day_14_main,
+    favorable_day_3_locf,  favorable_day_7_locf,  favorable_day_14_locf,
+    favorable_day_3_main_strict15,  favorable_day_7_main_strict15,  favorable_day_14_main_strict15,
+    favorable_day_3_locf_strict15,  favorable_day_7_locf_strict15,  favorable_day_14_locf_strict15,
+    gcs_max_during_icu,
+    icu_expire_flag, hospital_expire_flag, dod_30d, dod_1y,
+    # Confounders
+    charlson_index,
+    sofa_no_gcs,
+    sofa_resp, sofa_coag, sofa_liver, sofa_cv, sofa_renal,
+    sofa_resp_missing, sofa_coag_missing, sofa_liver_missing,
+    sofa_cv_missing, sofa_renal_missing, sofa_no_gcs_n_missing,
+    sedation_context_at_initial_gcs, analgesic_context_at_initial_gcs,
+    ed_sedative_analgesic_exposure,
+    early_icu_sedation_analgesia_flag,
+    sedation_duration_icu_h,
+    intubation_time, intubation_timing_category, intubation_duration_icu_h,
+    ed_hypoxia_flag, ed_hypotension_flag,
+    spo2_min_ed, sbp_min_ed,
+    ed_hypoxia_source, ed_hypotension_source,
+    anticoagulant_at_admission, antiplatelet_at_admission,
+    anticoag_parenteral_at_admission,
+    anticoag_warfarin, anticoag_doac,
+    antiplatelet_aspirin, antiplatelet_p2y12,
+    icd_coded_dementia_history,
+    icd_coded_seizure_proxy,
+    # ICU treatment intensity / process-of-care (SAP §5.7; descriptive, time-varying,
+    # NOT baseline confounder / model covariate — mediator of GCS->outcome)
+    cranial_neurosurgery, decompressive_craniectomy,
+    icp_monitor, pbto2_monitor, evd_drain, tracheostomy_icu,
+    mannitol, hypertonic_saline, hyperosmolar_therapy,
+    neuromuscular_blockade, barbiturate_infusion, antiseizure_med,
+    temperature_management_device, anticoag_reversal, systemic_corticosteroid,
+    any_cranial_neurosurgical_intervention, any_ich_directed_medical_therapy,
+    any_antiseizure_med,
+    # ICDPIC-R
+    head_ais_max, iss, niss, max_extracranial_ais,
+    ais_chest, ais_abdomen, ais_pelvis, ais_spine, ais_extremity,
+    # Provenance (constant per row)
+    mimic_iv_version     = !!provenance$mimic_iv_version,
+    mimic_iv_ed_version  = !!provenance$mimic_iv_ed_version,
+    extraction_datetime  = !!provenance$extraction_datetime,
+    codelists_hash       = !!provenance$codelists_hash,
+    sql_hash             = !!provenance$sql_hash,
+    reference_sql_commit_hash = !!provenance$reference_sql_commit_hash
+  )
+
+gcs2_cohort   <- dplyr::filter(cohort_built, cohort_member_liberal)
+gcs2_eligible <- dplyr::filter(cohort_built, eligible_member_liberal)
+
+arrow::write_parquet(gcs2_cohort, file.path(out_data_dir, "gcs2_cohort.parquet"))
+cat("gcs2_cohort.parquet rows (analytic, G1–G10):", nrow(gcs2_cohort),
+    "cols:", ncol(gcs2_cohort), "\n")
+
+# Eligible cohort (G1–G9) = selection denominator for the GCS-missing analysis.
+# It contains the analytic patients plus the eligible-but-GCS-missing patients;
+# gate_g10_initial_gcs and cohort_member_* distinguish included vs excluded.
+arrow::write_parquet(gcs2_eligible, file.path(out_data_dir, "gcs2_eligible.parquet"))
+cat("gcs2_eligible.parquet rows (eligible, G1–G9):", nrow(gcs2_eligible),
+    "| analytic:", sum(gcs2_eligible$cohort_member_liberal),
+    "| GCS-missing:", sum(!gcs2_eligible$gate_g10_initial_gcs), "\n")
+```
+
+# 4b. Extend attrition.parquet with the gate-(b) tail (G8–G10), stratified
+
+Stage 1 writes the screening attrition (G0–G7) per stratum. Here we append the
+severity (G8), competing-cause (G9), and Initial-GCS (G10) gates per stratum so
+that eFigure 7 shows differential attrition through the GCS gate. Counts come
+from the screened set `cohort_ext` (which carries Head AIS, competing-cause, and
+the G10 flag).
+
+```{r attrition-tail}
+# Read via an in-memory buffer (not a memory-mapped file) so we can safely
+# overwrite the same attrition.parquet path below. On Windows, arrow's default
+# mmap-backed read keeps the file locked, which blocks the in-place rewrite.
+.attr_path <- file.path(out_data_dir, "attrition.parquet")
+# Keep only the G0–G7 screening rows so re-running Stage 5 is idempotent
+# (drops any G8–G10 tail appended by a previous Stage 5 run before re-appending).
+attrition_screen <- read_parquet_buffered(.attr_path) |>
+  dplyr::filter(gate %in% paste0("G", 0:7))
+
+strata_cols <- c(overall = "overall", race_5cat = "race_5cat", sex = "sex",
+                 age_group_4cat = "age_group_4cat",
+                 language_3cat = "language_3cat", lep_proxy = "lep_proxy")
+
+tail_for_track <- function(df, track) {
+  member_cols <- if (track == "strict") {
+    c(G8 = "cohort_member_strict_pre_competing",
+      G9 = "eligible_member_strict",
+      G10 = "cohort_member_strict")
+  } else {
+    c(G8 = "cohort_member_liberal_pre_competing",
+      G9 = "eligible_member_liberal",
+      G10 = "cohort_member_liberal")
+  }
+  out <- list()
+  for (stype in names(strata_cols)) {
+    sv <- if (stype == "overall") rep("overall", nrow(df)) else
+            as.character(df[[strata_cols[[stype]]]])
+    sv[is.na(sv)] <- "NA"
+    for (g in names(member_cols)) {
+      tab <- tapply(df[[member_cols[[g]]]], sv,
+                    function(x) sum(x, na.rm = TRUE))
+      out[[length(out) + 1]] <- data.frame(
+        gate = g, cohort_track = track,
+        stratum_type = stype, stratum_value = names(tab),
+        n = as.integer(tab), stringsAsFactors = FALSE
+      )
+    }
+  }
+  do.call(rbind, out)
+}
+
+attrition_tail <- rbind(tail_for_track(cohort_ext, "strict"),
+                        tail_for_track(cohort_ext, "liberal"))
+
+attrition_full <- dplyr::bind_rows(attrition_screen, attrition_tail) |>
+  dplyr::group_by(cohort_track, stratum_type, stratum_value) |>
+  dplyr::arrange(match(gate, paste0("G", 0:10)), .by_group = TRUE) |>
+  dplyr::mutate(n_lost_at_gate = dplyr::lag(n, default = NA_integer_) - n) |>
+  dplyr::ungroup()
+
+arrow::write_parquet(attrition_full, .attr_path)
+cat("attrition.parquet extended to G0–G10; rows:", nrow(attrition_full), "\n")
+```
+
+# 5. Re-write gcs2_serial + gcs2_landmark_daily (cohort filter)
+
+```{r filter-serial-landmark}
+cohort_stays <- gcs2_cohort$stay_id
+gcs2_serial_final <- gcs2_serial_full |>
+  dplyr::filter(stay_id %in% cohort_stays)
+arrow::write_parquet(gcs2_serial_final, file.path(out_data_dir, "gcs2_serial.parquet"))
+cat("gcs2_serial.parquet rows (post-cohort-filter):", nrow(gcs2_serial_final), "\n")
+
+gcs2_landmark_final <- gcs2_landmark |>
+  dplyr::filter(stay_id %in% cohort_stays)
+arrow::write_parquet(gcs2_landmark_final, file.path(out_data_dir, "gcs2_landmark_daily.parquet"))
+cat("gcs2_landmark_daily.parquet rows (post-cohort-filter):", nrow(gcs2_landmark_final), "\n")
+```
+
+# 6. measurement_vulnerability.parquet
+
+```{r measurement-vulnerability}
+# 4 stratum types × E/V/M/Total × untestable_reason at INITIAL GCS only
+stratum_types <- list(
+  overall   = "overall",
+  race      = "race_5cat",
+  sex       = "sex",
+  age_group = "age_group_4cat",
+  lep_proxy = "lep_proxy"
+)
+
+mv_list <- list()
+for (stype_name in names(stratum_types)) {
+  stype_col <- stratum_types[[stype_name]]
+  if (stype_name == "overall") {
+    df <- gcs2_cohort |>
+      dplyr::mutate(.stratum_value = "overall")
+  } else {
+    df <- gcs2_cohort
+    df$.stratum_value <- df[[stype_col]]
+  }
+  # Per stratum × component, count testable/untestable rows.
+  # `pct` always uses the full stratum denominator.
+  for (comp in c("eye", "verbal", "motor", "total")) {
+    if (comp == "total") {
+      tab <- df |>
+        dplyr::group_by(.stratum_value) |>
+        dplyr::summarise(
+          n_total = dplyr::n(),
+          n_has_untestable = sum(initial_gcs_has_untestable, na.rm = TRUE),
+          .groups = "drop"
+        ) |>
+        dplyr::transmute(
+          stratum_type = stype_name,
+          stratum_value = .stratum_value,
+          gcs_component = "Total",
+          component_status = "untestable",
+          untestable_reason = "any",
+          n = n_has_untestable,
+          n_total = n_total,
+          pct = n_has_untestable / pmax(n_total, 1L)
+        )
+    } else {
+      utest_col <- sprintf("initial_gcs_%s_untestable", comp)
+      tab <- df |>
+        dplyr::mutate(
+          comp_untest = .data[[utest_col]],
+          component_status = ifelse(comp_untest, "untestable", "testable"),
+          reason_use  = ifelse(comp_untest, initial_gcs_untestable_reason, "testable")
+        ) |>
+        dplyr::group_by(.stratum_value, component_status, reason_use) |>
+        dplyr::summarise(n = dplyr::n(), .groups = "drop") |>
+        dplyr::group_by(.stratum_value) |>
+        dplyr::mutate(n_total = sum(n)) |>
+        dplyr::ungroup() |>
+        dplyr::transmute(
+          stratum_type = stype_name,
+          stratum_value = .stratum_value,
+          gcs_component = comp,
+          component_status = component_status,
+          untestable_reason = reason_use,
+          n = n,
+          n_total = n_total,
+          pct = n / pmax(n_total, 1L)
+        )
+    }
+    mv_list[[length(mv_list) + 1]] <- tab
+  }
+}
+measurement_vulnerability <- dplyr::bind_rows(mv_list)
+arrow::write_parquet(measurement_vulnerability,
+                     file.path(out_data_dir, "measurement_vulnerability.parquet"))
+cat("measurement_vulnerability.parquet rows:", nrow(measurement_vulnerability), "\n")
+```
+
+# 7. Final QC
+
+```{r final-qc}
+# Re-audit mimic.duckdb mtime — must match Stage 0
+audit_pre <- readRDS(file.path(out_data_dir, "_mimic_db_audit_pre.rds"))
+audit_post <- mimic_db_audit()
+cat("DB mtime PRE :", format(audit_pre$mtime), "\n")
+cat("DB mtime POST:", format(audit_post$mtime), "\n")
+cat("DB size PRE  :", audit_pre$size_bytes, "\n")
+cat("DB size POST :", audit_post$size_bytes, "\n")
+stopifnot(audit_pre$mtime == audit_post$mtime)
+stopifnot(audit_pre$size_bytes == audit_post$size_bytes)
+cat("Read-only audit: PASS (DB unchanged)\n\n")
+
+# Cohort N counts
+cat("Cohort N (strict): ", sum(gcs2_cohort$cohort_member_strict),  "\n")
+cat("Cohort N (liberal):", sum(gcs2_cohort$cohort_member_liberal), "\n")
+cat("Cohort N (extended; this table):", nrow(gcs2_cohort), "\n")
+
+# Initial GCS triplet rate
+cat("\nInitial GCS triplet rate: 100% (all cohort members by construction)\n")
+
+# SOFA missing rates
+cat("\nSOFA component missing rates:\n")
+print(colSums(gcs2_cohort[, c("sofa_resp_missing","sofa_coag_missing","sofa_liver_missing",
+                              "sofa_cv_missing","sofa_renal_missing")]))
+
+# String column NA / Unknown
+cat("\nrace_unknown count:", sum(gcs2_cohort$race_unknown), "\n")
+cat("language Unknown-Missing count:", sum(gcs2_cohort$language_unknown), "\n")
+```
+
+# 8. Self-check
+
+```{r self-check}
+# (b)-ordering invariants. Stage 2/3/4 run on the SCREENED set (G1–G7);
+# Stage 5 applies G8 (Head AIS) → G9 (competing-cause) → G10 (Initial GCS).
+n_screened <- sum(cohort_ids$screened_member_liberal)
+n_gcs_flag <- sum(cohort_ids$screened_member_liberal & cohort_ids$gate_g10_initial_gcs)
+
+# outcomes / covariates: one row per screened stay (incl. GCS-missing).
+stopifnot(nrow(outcomes_cohort)   == n_screened)
+stopifnot(nrow(covariates_cohort) == n_screened)
+# initial GCS: one row per screened stay WITH a complete triplet (G10 flag).
+stopifnot(nrow(initial_gcs) == n_gcs_flag)
+
+# Primary analytic cohort = eligible (G1–G9) ∧ G10; eligible retains GCS-missing.
+stopifnot(nrow(gcs2_cohort)   == sum(cohort_ext$cohort_member_liberal,   na.rm = TRUE))
+stopifnot(nrow(gcs2_eligible) == sum(cohort_ext$eligible_member_liberal, na.rm = TRUE))
+
+stopifnot(sum(gcs2_cohort$cohort_member_strict) <= sum(gcs2_cohort$cohort_member_liberal))
+stopifnot(all(gcs2_cohort$cohort_member_liberal))
+stopifnot(all(gcs2_cohort$gate_g10_initial_gcs))            # analytic ⇒ GCS complete
+stopifnot(all(!is.na(gcs2_cohort$head_ais_max)))
+stopifnot(all(gcs2_cohort$head_ais_max >= 2))
+stopifnot(all(!gcs2_cohort$non_tbi_competing_cause_of_impaired_consciousness))
+# Eligible cohort passes G8 + G9 but may be GCS-missing (G10 flag varies).
+stopifnot(all(gcs2_eligible$gate_g8_head_ais_ge2))
+stopifnot(all(gcs2_eligible$gate_g9_no_non_tbi_competing_cause))
+
+# Initial GCS exposure present and in [3, 15].
+# Review F2: analytic membership comes from the Stage-1 G10 flag, but the
+# exposure VALUE is a Stage-2 join with an independent dedup, so the two paths
+# can diverge (e.g. via the F3 dedup edge case). A range check with na.rm=TRUE
+# would let an analytic row with NA exposure pass silently. Assert the value is
+# never NA, and that the count of G10-flagged analytic stays equals the count
+# of non-NA Initial-GCS values, before the range check.
+stopifnot(all(!is.na(gcs2_cohort$initial_gcs_total)))
+stopifnot(
+  sum(cohort_ext$cohort_member_liberal & cohort_ext$gate_g10_initial_gcs, na.rm = TRUE) ==
+    sum(!is.na(gcs2_cohort$initial_gcs_total))
+)
+stopifnot(all(gcs2_cohort$initial_gcs_total >= 3 & gcs2_cohort$initial_gcs_total <= 15))
+
+# Schema sanity — check that all key columns exist
+required_cols <- c(
+  "subject_id","hadm_id","stay_id",
+  "age","age_topcoded_91","age_group_4cat","age_binary_ge75","sex",
+  "race","race_5cat","race_unknown","race_binary_white_vs_other",
+  "language","language_3cat","language_unknown","lep_proxy","insurance",
+  "tbi_icd_codes","tbi_source","mechanism",
+  "polytrauma_strict","polytrauma_liberal",
+  "cohort_member_strict_pre_head_ais_minimum",
+  "cohort_member_liberal_pre_head_ais_minimum",
+  "gate_g8_head_ais_ge2",
+  "cohort_member_strict_pre_competing","cohort_member_liberal_pre_competing",
+  "non_tbi_competing_cause_of_impaired_consciousness",
+  "gate_g9_no_non_tbi_competing_cause",
+  "eligible_member_strict","eligible_member_liberal",
+  "gate_g10_initial_gcs",
+  "ed_competing_cause_min_seq","ed_competing_cause_n_codes",
+  "ed_competing_cause_icd_codes","ed_competing_cause_icd_titles",
+  "cohort_member_strict","cohort_member_liberal",
+  "initial_gcs_eye","initial_gcs_verbal","initial_gcs_motor","initial_gcs_total",
+  "initial_gcs_untestable_reason","initial_gcs_communication_context",
+  "pupil_left_reactive_first","pupil_right_reactive_first",
+  "pupil_left_size_mm_first","pupil_right_size_mm_first",
+  "gcs_icu_discharge_total","gcs_icu_discharge_missing",
+  "primary_composite_favorable_icu_dc","primary_composite_favorable_icu_dc_missing_unfav",
+  "favorable_day_3_main","favorable_day_7_main","favorable_day_14_main",
+  "favorable_day_3_locf","favorable_day_7_locf","favorable_day_14_locf",
+  "favorable_day_3_main_strict15","favorable_day_7_main_strict15","favorable_day_14_main_strict15",
+  "favorable_day_3_locf_strict15","favorable_day_7_locf_strict15","favorable_day_14_locf_strict15",
+  "charlson_index","sofa_no_gcs",
+  "intubation_time","intubation_timing_category",
+  "ed_hypoxia_flag","ed_hypotension_flag",
+  "anticoagulant_at_admission","antiplatelet_at_admission",
+  "icd_coded_dementia_history","icd_coded_seizure_proxy",
+  "head_ais_max","iss","niss","max_extracranial_ais",
+  "mimic_iv_version","extraction_datetime","reference_sql_commit_hash"
+)
+missing_cols <- setdiff(required_cols, names(gcs2_cohort))
+if (length(missing_cols) > 0) {
+  stop("Missing required columns: ", paste(missing_cols, collapse = ", "))
+}
+
+# Total columns vs expected ~95-100
+cat("gcs2_cohort total columns:", ncol(gcs2_cohort), "\n")
+
+cat("Stage 5 self-check: PASS\n")
+```
+
+# 9. Summary
+
+```{r summary}
+summary_df <- data.frame(
+  metric = c(
+    "gcs2_cohort rows / cols",
+    "gcs2_serial rows (filtered)",
+    "gcs2_landmark_daily rows (filtered)",
+    "measurement_vulnerability rows",
+    "Cohort strict / liberal",
+    "Head AIS 1 excluded strict / liberal",
+    "Non-TBI competing-cause excluded strict / liberal",
+    "Initial GCS total median (IQR)",
+    "ICU dc GCS missing",
+    "Primary composite favorable",
+    "ICU mortality / hospital mortality / 30d / 1y",
+    "Median Charlson / SOFA-no-GCS",
+    "Intubated at ICU admission / new in ICU / no evidence",
+    "ED hypoxia / hypotension",
+    "Anticoag at admission / antiplatelet",
+    "Dementia / ICD-coded seizure proxy",
+    "DB mtime audit (PRE == POST)"
+  ),
+  value = c(
+    sprintf("%d / %d", nrow(gcs2_cohort), ncol(gcs2_cohort)),
+    nrow(gcs2_serial_final),
+    nrow(gcs2_landmark_final),
+    nrow(measurement_vulnerability),
+    sprintf("%d / %d", sum(gcs2_cohort$cohort_member_strict),
+                       sum(gcs2_cohort$cohort_member_liberal)),
+    sprintf("%d / %d",
+            head_ais_minimum_impact$n_head_ais_1_excluded[
+              head_ais_minimum_impact$cohort == "strict"],
+            head_ais_minimum_impact$n_head_ais_1_excluded[
+              head_ais_minimum_impact$cohort == "liberal"]),
+    sprintf("%d / %d",
+            non_tbi_competing_impact$n_excluded[
+              non_tbi_competing_impact$cohort == "strict"],
+            non_tbi_competing_impact$n_excluded[
+              non_tbi_competing_impact$cohort == "liberal"]),
+    sprintf("%g (%g-%g)",
+            median(gcs2_cohort$initial_gcs_total, na.rm = TRUE),
+            quantile(gcs2_cohort$initial_gcs_total, 0.25, na.rm = TRUE),
+            quantile(gcs2_cohort$initial_gcs_total, 0.75, na.rm = TRUE)),
+    sum(gcs2_cohort$gcs_icu_discharge_missing),
+    sum(gcs2_cohort$primary_composite_favorable_icu_dc, na.rm = TRUE),
+    sprintf("%d / %d / %d / %d",
+            sum(gcs2_cohort$icu_expire_flag),
+            sum(gcs2_cohort$hospital_expire_flag),
+            sum(gcs2_cohort$dod_30d),
+            sum(gcs2_cohort$dod_1y)),
+    sprintf("%g / %g",
+            median(gcs2_cohort$charlson_index, na.rm = TRUE),
+            median(gcs2_cohort$sofa_no_gcs, na.rm = TRUE)),
+    sprintf("%d / %d / %d",
+            sum(gcs2_cohort$intubation_timing_category == "already_intubated_at_icu_admission"),
+            sum(gcs2_cohort$intubation_timing_category == "new_in_icu"),
+            sum(gcs2_cohort$intubation_timing_category == "no_invasive_vent_evidence")),
+    sprintf("%d / %d",
+            sum(gcs2_cohort$ed_hypoxia_flag),
+            sum(gcs2_cohort$ed_hypotension_flag)),
+    sprintf("%d / %d",
+            sum(gcs2_cohort$anticoagulant_at_admission),
+            sum(gcs2_cohort$antiplatelet_at_admission)),
+    sprintf("%d / %d",
+            sum(gcs2_cohort$icd_coded_dementia_history),
+            sum(gcs2_cohort$icd_coded_seizure_proxy)),
+    as.character(audit_pre$mtime == audit_post$mtime)
+  ),
+  stringsAsFactors = FALSE
+)
+kable(summary_df, caption = "GCS2.0 Build — Stage 5 final summary")
+```
+
+```{r cleanup}
+DBI::dbExecute(con, "DROP TABLE IF EXISTS _cohort_intimes")
+DBI::dbDisconnect(con, shutdown = TRUE)
+```

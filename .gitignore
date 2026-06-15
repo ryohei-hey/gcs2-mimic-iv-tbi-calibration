@@ -1,0 +1,34 @@
+# Local data and derived outputs
+data/
+output/
+reports/
+docs/reports/
+
+# MIMIC and derived patient-level files
+*.duckdb
+*.parquet
+*.csv.gz
+*.rds
+*.RDS
+
+# R / Quarto local artifacts
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+.quarto/
+*_files/
+*.html
+*.knit.md
+*.qmd.tmp*
+*.tmp*
+*.log
+Rplots.pdf
+
+# Local environment files
+.Renviron
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+.vscode/
